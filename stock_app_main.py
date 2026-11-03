@@ -57,7 +57,12 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.24"
+APP_VERSION = "v2.1.25"
+# [2026-11-03] v2.1.24 → v2.1.25: "투입원금 기준 성과" 추가 + "투자원금" 용어 정리(Jone 요청).
+#  기존 "투자원금"은 지금 보유한 주식의 매입원가라서 사고팔 때마다 바뀌었다(Jone: "원금은 손익·매매로 바뀌면
+#  안 되고, 추가 입금하면 늘어야 한다"). 현금출납내역의 "입금"을 누적 투입원금, "출금"을 누적 인출로 보고
+#  총손익 = (현재 총자산 + 누적 인출) − 누적 투입원금 을 대시보드 카드로 보여준다. 기존 계산은 그대로 두고
+#  화면 이름만 "매입원가"로 바꿨다(시트·스냅샷 열 이름은 그대로).
 # [2026-10-27] v2.1.23 → v2.1.24: "누적 총손익(평가손익 + 실현손익)" 카드 추가(Jone 요청).
 #  손실 종목을 일부 팔자 "투자원금"이 판 주식의 원가만큼 줄고 평가손익은 좋아 보여서, 매매 자체로 재산이
 #  줄거나 는 것처럼 오해하기 쉬웠다. 대시보드의 작은 캡션을 [평가손익 | 실현손익 | 누적 총손익] 카드 3개로
@@ -5928,7 +5933,8 @@ def main(spreadsheet_id: str):
     st.markdown("<div style='margin-top:-0.5rem'></div>", unsafe_allow_html=True)
 
     if selected_main_tab == "📈 통합 대시보드":
-        render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=trade_df, transfer_df=transfer_df)
+        render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=trade_df, transfer_df=transfer_df,
+                         cashlog_df=cashlog_df)
     elif selected_main_tab == "💼 보유 종목":
         render_holdings(holdings_df, prices, nonstock_df, 시세기준시각=시세기준시각, trade_df=trade_df)
     elif selected_main_tab == "📐 기술적 분석":
@@ -6200,10 +6206,61 @@ def render_total_pnl_cards(unrealized: float, realized: float, label_suffix: str
                 f'<div class="metric-value" style="color:{color_pnl(value)}">{fmt_money_full(value)}</div>'
                 f'<div style="font-size:0.75rem;color:var(--text-dim2);margin-top:2px">{note}</div>'
                 '</div>', unsafe_allow_html=True)
-    st.caption("💡 주식을 팔면 그 주식의 원가가 '투자원금'에서 빠지고, 손익은 '평가손익'에서 '실현손익'으로 옮겨 갑니다. "
+    st.caption("💡 주식을 팔면 그 주식의 원가가 '매입원가'에서 빠지고, 손익은 '평가손익'에서 '실현손익'으로 옮겨 갑니다. "
                "매매만으로 재산이 늘거나 줄지는 않으니(거래세·수수료 제외) 성과는 '누적 총손익'으로 보세요.")
 
-def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None, transfer_df=None):
+def calc_contribution_summary(cashlog_df) -> dict:
+    """[v2.1.25 신규] 현금출납내역에서 외부 입출금 합계를 구한다.
+    입금 = 외부에서 계좌로 넣은 돈(최초 투입 포함) → 누적 투입원금, 출금 = 생활비 등으로 꺼낸 돈 → 누적 인출."""
+    out = {"입금": 0, "출금": 0, "입금건수": 0, "첫입금일": ""}
+    if cashlog_df is None or cashlog_df.empty or not {"구분", "금액"} <= set(cashlog_df.columns):
+        return out
+    df = cashlog_df.copy()
+    df["_amt"] = pd.to_numeric(df["금액"].astype(str).str.replace(",", "").str.replace("원", "").str.strip(),
+                               errors="coerce").fillna(0)
+    kind = df["구분"].astype(str).str.strip()
+    dep = df[kind == "입금"]
+    out["입금"] = int(dep["_amt"].sum())
+    out["출금"] = int(df.loc[kind == "출금", "_amt"].sum())
+    out["입금건수"] = len(dep)
+    if "날짜" in dep.columns and not dep.empty:
+        dates = sorted(str(d)[:10] for d in dep["날짜"] if str(d).strip())
+        out["첫입금일"] = dates[0] if dates else ""
+    return out
+
+def render_contribution_performance(total_eval: float, cashlog_df):
+    """[v2.1.25 신규] 투입원금 기준 성과: 누적 투입원금 · 누적 인출 · 현재 총자산 · 총손익.
+    총손익 = (현재 총자산 + 누적 인출) − 누적 투입원금. 매매·평가손익으로는 원금이 바뀌지 않고,
+    외부 입금이 있을 때만 투입원금이 늘어난다(생활비 인출은 원금을 깎지 않고 '인출'로 따로 표시)."""
+    st.markdown('<div class="section-title">투입원금 기준 성과</div>', unsafe_allow_html=True)
+    c = calc_contribution_summary(cashlog_df)
+    if c["입금"] <= 0:
+        st.info("현금출납내역 시트에 '입금' 기록이 없어 계산할 수 없습니다. 처음 계좌에 넣은 돈을 "
+                "날짜 · 계좌 · 구분(입금) · 금액 · 사유('최초 투입') 한 줄로 기록해주세요. 이후 추가 입금도 같은 방식으로 기록합니다.")
+        return
+    pnl = total_eval + c["출금"] - c["입금"]
+    pct = pnl / c["입금"] * 100 if c["입금"] else 0
+    cards = [
+        ("누적 투입원금", fmt_money_full(c["입금"]), None, f"입금 {c['입금건수']}건 · 첫 입금 {c['첫입금일'] or '-'}"),
+        ("누적 인출", fmt_money_full(c["출금"]), None, "생활비 등으로 꺼낸 돈 (손실 아님)"),
+        ("현재 총자산", fmt_money_full(total_eval), None, "주식·ETF + TDF/펀드 + 현금성자산"),
+        ("총손익", f"{fmt_money_full(pnl)} ({fmt_pct(pct)})", pnl, "(총자산 + 인출) − 투입원금"),
+    ]
+    cols = st.columns(4)
+    for col, (label, value, sign, note) in zip(cols, cards):
+        color = color_pnl(sign) if sign is not None else "inherit"
+        with col:
+            st.markdown(
+                '<div class="metric-card" style="background:var(--card-bg);border:1px solid var(--card-border)">'
+                f'<div class="metric-label">{label}</div>'
+                f'<div class="metric-value" style="color:{color}">{value}</div>'
+                f'<div style="font-size:0.75rem;color:var(--text-dim2);margin-top:2px">{note}</div>'
+                '</div>', unsafe_allow_html=True)
+    st.caption("💡 투입원금은 외부에서 넣은 돈이라 매매·손익으로는 바뀌지 않고, 추가 입금할 때만 늘어납니다. "
+               "현금출납내역의 입금·출금 기록과 비주식자산의 예수금 잔액이 실제와 맞아야 정확합니다. "
+               "수익률은 중간 입출금을 반영하지 않은 단순 비율입니다.")
+
+def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None, transfer_df=None, cashlog_df=None):
 
     # [2026-08-19 추가, 2026-09-22 문구 갱신] 장 시작 전(09:00 KST 이전)/장 마감 후
     # (15:30~20:00) 안내 배너. Jone 제보 + 실측(16:52, ETF 3종목은 정규장 종가와 정확히
@@ -6273,14 +6330,14 @@ def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None
             f'</div>'
         )
 
-    stock_tile = _asset_tile("📈", "주식/ETF", "#7C6CF0", stock_eval, stock_pct_w, f"원금 {fmt_money_full(stock_cost)}", "", stock_pct)
+    stock_tile = _asset_tile("📈", "주식/ETF", "#7C6CF0", stock_eval, stock_pct_w, f"매입원가 {fmt_money_full(stock_cost)}", "", stock_pct)
     tdf_tile   = _asset_tile("🏦", "TDF/펀드", "#1FBFA0", tdf_eval, tdf_pct_w, f"원금 {fmt_money_full(tdf_cost)}", "", tdf_pct)
     cash_tile  = _asset_tile("💰", "현금성자산", "#6B6F7A", cash_eval, cash_pct_w, "예수금 등", "변동 없음", None)
     breakdown_grid_html = f'<div class="asset-breakdown-grid">{stock_tile}{tdf_tile}{cash_tile}</div>'
 
     hero_html = (
         f'<div class="hero-card">'
-        f'<div class="hero-label">총 투자원금 <span class="cost-emph">{fmt_money_full(total_cost)}</span> → 통합 평가금액</div>'
+        f'<div class="hero-label">보유 매입원가 <span class="cost-emph">{fmt_money_full(total_cost)}</span> → 통합 평가금액</div>'
         f'<div class="hero-row">'
         f'<div class="hero-value">{fmt_money_full(total_eval)}</div>'
         f'<div class="hero-pnl" style="color:{color_pnl(total_pnl)}">{fmt_money_full(total_pnl)} ({fmt_pct(total_pct)})</div>'
@@ -6301,6 +6358,9 @@ def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None
     # 한눈에 보이게 하는 것이 목적(손실 종목 매도 후 투자원금이 줄어 손실이 난 것처럼 보이던 오해 해소).
     if realized_total != 0:
         render_total_pnl_cards(total_pnl, realized_total, label_suffix="전체 자산")
+
+    # [v2.1.25] 외부 입출금 기준 성과 (Jone이 생각하는 "원금" 기준)
+    render_contribution_performance(total_eval, cashlog_df)
 
     # ── 계좌별 현황 ──
     st.markdown('<div class="section-title">계좌별 현황</div>', unsafe_allow_html=True)
@@ -6353,7 +6413,7 @@ def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None
             </div>
             <div class="acct-divider"></div>
             <div class="acct-row">
-                <span class="acct-row-label">투자원금</span>
+                <span class="acct-row-label">매입원가</span>
                 <span class="acct-row-val">{fmt_money_full(cost_a)}</span>
             </div>
             <div class="acct-divider-light"></div>
@@ -6481,7 +6541,7 @@ def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None
     # ── 월별 자산 추이 ──
     if not monthly_df.empty:
         st.markdown('<div class="section-title">월별 자산 추이</div>', unsafe_allow_html=True)
-        st.caption("📌 빨간 막대 = 그 달 말 기준 통합 평가금액 · 파란 선·점 = 그 달 말 기준 통합 투자원금. 정확한 금액은 막대 위에 마우스를 올리거나 아래 표를 확인하세요.")
+        st.caption("📌 빨간 막대 = 그 달 말 기준 통합 평가금액 · 파란 선·점 = 그 달 말 기준 보유 매입원가. 정확한 금액은 막대 위에 마우스를 올리거나 아래 표를 확인하세요.")
         if len(monthly_df) < 2:
             st.info("월별 데이터가 1개월치만 있어 추이(변화)를 비교할 수 없습니다. 매월 스냅샷이 쌓이면 추이선이 나타납니다.")
         try:
@@ -6603,7 +6663,7 @@ def render_holdings(holdings_df, prices, nonstock_df=None, 시세기준시각=No
         stock_pct_w = s["stock_eval"] / s["total_eval"] * 100 if s["total_eval"] else 0
         st.markdown(f"""
         <div class="hero-card">
-            <div class="hero-label">투자원금 {fmt_money_full(s['stock_cost'])} → 보유 주식/ETF 평가금액</div>
+            <div class="hero-label">매입원가 {fmt_money_full(s['stock_cost'])} → 보유 주식/ETF 평가금액</div>
             <div class="hero-row">
                 <div class="hero-value">{fmt_money_full(s['stock_eval'])}</div>
                 <div class="hero-pnl" style="color:{color_pnl(s['stock_pnl'])}">{fmt_money_full(s['stock_pnl'])} ({fmt_pct(s['stock_pct'])})</div>
@@ -6651,7 +6711,7 @@ def render_holdings(holdings_df, prices, nonstock_df=None, 시세기준시각=No
     with m1:
         st.markdown(f"""
         <div class="metric-card" style="background:var(--card-bg);border:1px solid var(--card-border)">
-            <div class="metric-label">보유종목 투자원금 ({선택계좌})</div>
+            <div class="metric-label">보유종목 매입원가 ({선택계좌})</div>
             <div class="metric-value">{fmt_money_full(filt_cost)}</div>
         </div>""", unsafe_allow_html=True)
     with m2:
@@ -6708,7 +6768,7 @@ def render_holdings(holdings_df, prices, nonstock_df=None, 시세기준시각=No
             "수량": int(row["보유수량"]),
             "평단": int(row["평균단가"]),
             "현재가": int(cur_val) if pd.notna(cur_val) else None,
-            "투자원금": int(row["매입금액"]),
+            "매입원가": int(row["매입금액"]),
             "평가금액": int(row["평가금액"]),
             "손익": int(row["평가손익"]),
             "수익률": float(row["수익률"]),
@@ -6745,19 +6805,19 @@ def render_holdings(holdings_df, prices, nonstock_df=None, 시세기준시각=No
                     <span><b>현재가</b> {현재가_str}원{시세표시}</span>
                     <span><b>평단</b> {r['평단']:,}원</span>
                     <span><b>수량</b> {r['수량']:,}주</span>
-                    <span><b>투자원금</b> {r['투자원금']:,}원</span>
+                    <span><b>매입원가</b> {r['매입원가']:,}원</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
     else:
-        show_cols = ["구분", "종목명", "계좌", "수량", "평단", "현재가", "투자원금", "평가금액", "손익", "수익률"]
+        show_cols = ["구분", "종목명", "계좌", "수량", "평단", "현재가", "매입원가", "평가금액", "손익", "수익률"]
         styled_table = table_df[show_cols].style.map(style_pnl_cell, subset=["손익", "수익률"])
 
         col_config = {
             "수량": st.column_config.NumberColumn("수량", format="localized"),
             "평단": st.column_config.NumberColumn("평단", format="localized"),
             "현재가": st.column_config.NumberColumn("현재가", format="localized"),
-            "투자원금": st.column_config.NumberColumn("투자원금", format="localized"),
+            "매입원가": st.column_config.NumberColumn("매입원가", format="localized"),
             "평가금액": st.column_config.NumberColumn("평가금액", format="localized"),
             "손익": st.column_config.NumberColumn("손익", format="localized"),
             "수익률": st.column_config.NumberColumn("수익률", format="%.2f%%"),
