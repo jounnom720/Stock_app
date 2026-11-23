@@ -1,6 +1,10 @@
 """
 월별 스냅샷 자동 저장 스크립트 (GitHub Actions 전용)
 ====================================================
+[2026-11-23] 앱(stock_app_main.py)과 어긋나 있던 두 가지를 맞춤: ① 거래일자 정렬 고정(같은 날 매수→매도 순서
+뒤바뀜 방지) ② 미국 주식의 티커·평균단가·현재가 원화 환산. 아직 앱과 다른 점은 국내 종목 시세 소스뿐이다
+(앱=pykrx 우선, 이 파일=야후 파이낸스) — 월초 00시대 실행이라 전월 마지막 거래일 종가를 읽으므로 값 차이는 작다.
+
 매일 정해진 시각에 실행되지만, 실제로는 "오늘이 한국시간 기준 1일"일 때만 동작한다
 (GitHub Actions의 cron은 '매월 1일'을 직접 지정할 수 없어, 매일 실행 + 내부에서 날짜 체크
 방식을 쓴다). '사용자계정' 화이트리스트 시트를 서비스 계정으로 읽어 활성 사용자 목록을
@@ -123,6 +127,17 @@ ASSET_MASTER = {
 }
 
 
+def get_asset_market(code: str) -> str:
+    """종목코드로 국내(KR)/해외(US) 판별 — stock_app_main.py의 get_asset_market과 동일 규칙.
+    [2026-11-23 추가] 이 함수가 없어서 미국 주식(AAPL 등)을 'AAPL.KS'라는 잘못된 티커로 조회했다."""
+    code = str(code).strip().upper()
+    if ASSET_MASTER.get(code):
+        return "KR"  # 이 파일의 ASSET_MASTER에는 국내 종목만 있음(앱 쪽에 US 항목이 생기면 함께 갱신)
+    if re.fullmatch(r"[A-Z]{1,5}", code):
+        return "US"
+    return "KR"
+
+
 def get_asset_ticker(code: str) -> str:
     code = str(code).strip()
     if not code:
@@ -130,7 +145,39 @@ def get_asset_ticker(code: str) -> str:
     meta = ASSET_MASTER.get(code)
     if meta:
         return meta["ticker"]
+    if get_asset_market(code) == "US":
+        return code.upper()  # [2026-11-23] 앱과 동일: 미국 종목은 접미사 없이 코드 그대로
     return f"{code}.KS"
+
+
+# [2026-11-23 추가] 환율 — stock_app_main.py의 get_usd_krw_rate_safe / FALLBACK_USD_KRW_RATE와 동일 규칙.
+# 앱 쪽 값(FALLBACK_USD_KRW_RATE)을 바꾸면 이 값도 함께 바꿀 것. 실행 한 번에 사용자 여러 명을
+# 처리하므로 환율은 한 번만 조회해 재사용한다(앱의 1시간 캐시에 해당).
+FALLBACK_USD_KRW_RATE = 1380
+_USD_KRW_CACHE = {}
+
+
+def get_usd_krw_rate_safe() -> float:
+    if "rate" in _USD_KRW_CACHE:
+        return _USD_KRW_CACHE["rate"]
+    rate = None
+    try:
+        hist = yf.Ticker("KRW=X").history(period="5d")
+        if not hist.empty:
+            rate = float(hist["Close"].dropna().iloc[-1])
+    except Exception as e:
+        log.warning("환율 조회 실패: %s", e)
+    if not rate:
+        log.warning("환율 조회 실패 — 비상용 근사 환율 %s 사용", FALLBACK_USD_KRW_RATE)
+        rate = FALLBACK_USD_KRW_RATE
+    _USD_KRW_CACHE["rate"] = rate
+    return rate
+
+
+def _to_krw_if_foreign(ticker: str, price: float) -> float:
+    if ticker.endswith(".KS") or ticker.endswith(".KQ"):
+        return price
+    return price * get_usd_krw_rate_safe()
 
 
 def get_current_price(code: str, prices: dict):
@@ -165,9 +212,9 @@ def get_prices(tickers: list) -> dict:
                 if hasattr(latest, "items"):
                     for t, p in latest.items():
                         if pd.notna(p):
-                            prices[t] = float(p)
+                            prices[t] = _to_krw_if_foreign(t, float(p))
                 elif len(tickers) == 1 and pd.notna(latest):
-                    prices[tickers[0]] = float(latest)
+                    prices[tickers[0]] = _to_krw_if_foreign(tickers[0], float(latest))
     except Exception as e:
         log.warning("일괄 시세 조회 실패: %s", e)
 
@@ -176,7 +223,7 @@ def get_prices(tickers: list) -> dict:
         try:
             hist = yf.Ticker(t).history(period="5d")
             if not hist.empty:
-                prices[t] = float(hist["Close"].dropna().iloc[-1])
+                prices[t] = _to_krw_if_foreign(t, float(hist["Close"].dropna().iloc[-1]))
         except Exception as e:
             log.warning("개별 시세 조회 실패 [%s]: %s", t, e)
     return prices
@@ -190,7 +237,7 @@ def _replay_trade_ledger(trade_df: pd.DataFrame):
         return [], {}
     df = trade_df.copy()
     df["_거래일자_dt"] = pd.to_datetime(df["거래일자"], errors="coerce")
-    df = df.sort_values("_거래일자_dt").reset_index(drop=True)
+    df = df.sort_values("_거래일자_dt", kind="stable").reset_index(drop=True)  # [2026-11-23] 같은 날짜는 입력 순서 유지(앱과 동일 수정)
 
     qty_held, avg_cost, names, sell_events = {}, {}, {}, []
     for _, row in df.iterrows():
@@ -200,7 +247,6 @@ def _replay_trade_ledger(trade_df: pd.DataFrame):
         qty = int(_safe_num(row.get("거래수량", 0)))
         price = _safe_num(row.get("거래단가", 0))
         구분 = str(row.get("거래구분", "")).strip()
-        date_ = row["_거래일자_dt"]
         key = (account, code)
         names[key] = name
 
@@ -236,6 +282,8 @@ def calc_holdings(trade_df: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for (account, code), h in final_state.items():
         avg, qty = h["평균단가"], h["보유수량"]
+        if avg and get_asset_market(code) == "US":
+            avg = avg * get_usd_krw_rate_safe()  # [2026-11-23] 앱과 동일: 미국 종목 평균단가를 원화로 환산
         rows.append({
             "종목코드": code, "종목명": h["종목명"], "계좌": account,
             "보유수량": qty, "평균단가": round(avg), "매입금액": round(avg * qty),

@@ -57,7 +57,13 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.26"
+APP_VERSION = "v2.1.27"
+# [2026-11-23] v2.1.26 → v2.1.27: 같은 날짜 거래의 처리 순서가 뒤바뀔 수 있던 버그 수정(정렬 고정).
+#  원인: pandas sort_values()의 기본 정렬(quicksort)은 값이 같은 행(같은 거래일자)의 원래 순서를
+#  보장하지 않는다. 거래이력이 약 60행을 넘으면 같은 날 "매수→매도"가 "매도→매수"로 뒤바뀌어
+#  평균단가·보유수량·실현손익이 틀어질 수 있었다(재현: 실현손익 500이어야 할 값이 400, 없는 10주 발생).
+#  수정: 거래일자 정렬 4곳(_replay_trade_ledger·보유수량 초과 매도 검사·평균단가 시계열·매도 이후 타임라인)을
+#  kind="stable"(같은 값이면 시트에 입력한 원래 순서 유지)로 고정. monthly_snapshot_job.py도 동일 수정.
 # [2026-11-23] v2.1.25 → v2.1.26: 표기 이름 "Jone" → "John" 일괄 변경(John 요청). 화면 표시·주석 모두 변경.
 #  단, APP_TAG_VALUE("jone_asset_manager")는 구글 드라이브에 이미 저장된 파일 식별 태그라서 바꾸면
 #  기존 사용자 시트를 못 찾게 되므로 그대로 둠(화면에 보이지 않는 내부 식별자).
@@ -3369,7 +3375,7 @@ def validate_trade_df(trade_df: pd.DataFrame) -> list:
     df_sorted = trade_df.copy()
     if "거래일자" in df_sorted.columns:
         df_sorted["_정렬일자"] = pd.to_datetime(df_sorted["거래일자"], errors="coerce")
-        df_sorted = df_sorted.sort_values("_정렬일자")
+        df_sorted = df_sorted.sort_values("_정렬일자", kind="stable")  # [v2.1.27] 같은 날짜는 입력 순서 유지
     holdings_qty = {}
     overdraw_names = []
     for _, row in df_sorted.iterrows():
@@ -3414,7 +3420,7 @@ def _replay_trade_ledger(trade_df: pd.DataFrame):
 
     df = trade_df.copy()
     df["_거래일자_dt"] = pd.to_datetime(df["거래일자"], errors="coerce")
-    df = df.sort_values("_거래일자_dt").reset_index(drop=True)
+    df = df.sort_values("_거래일자_dt", kind="stable").reset_index(drop=True)  # [v2.1.27] 같은 날짜는 입력 순서 유지(매수→매도 뒤바뀜 방지)
 
     qty_held = {}
     avg_cost = {}
@@ -7211,7 +7217,7 @@ def _avg_cost_series(trade_df: pd.DataFrame, code: str) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=["Date", "평균단가"])
     df["_dt"] = pd.to_datetime(df["거래일자"], errors="coerce")
-    df = df.dropna(subset=["_dt"]).sort_values("_dt")
+    df = df.dropna(subset=["_dt"]).sort_values("_dt", kind="stable")  # [v2.1.27] 같은 날짜는 입력 순서 유지
 
     qty_held = 0
     avg_cost = 0.0
@@ -7699,7 +7705,7 @@ def render_cashflow(trade_df, cashlog_df=None):
 
     trade_sorted = trade_df.copy()
     trade_sorted["거래일자_dt"] = pd.to_datetime(trade_sorted["거래일자"], errors="coerce")
-    trade_sorted = trade_sorted.sort_values("거래일자_dt")
+    trade_sorted = trade_sorted.sort_values("거래일자_dt", kind="stable")  # [v2.1.27] 같은 날짜는 입력 순서 유지
 
     # ── 이벤트 목록 구성: 주식/ETF 매도만 ──
     events = []
