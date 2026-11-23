@@ -57,7 +57,12 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.27"
+APP_VERSION = "v2.1.28"
+# [2026-11-23] v2.1.27 → v2.1.28: 기술적 분석 차트의 "내 평균단가" 선 계산 수정(_avg_cost_series).
+#  같은 종목을 여러 계좌에 갖고 있을 때, 한 계좌에서만 일부 매도하면 남은 보유분의 실제 평균단가와
+#  차트 선이 어긋났다(예: 계좌A 10주@100·계좌B 10주@200에서 A만 전량 매도 → 실제 평단 200인데 차트 150).
+#  이전엔 모든 계좌를 하나로 합쳐 평균을 냈기 때문. 이제 계좌별로 평균단가를 따로 계산(보유종목 표와 같은 방식)한 뒤,
+#  시점마다 "현재 보유 중인 계좌들"의 수량 가중평균을 선으로 그린다. 매수만 있는 경우 값은 이전과 동일.
 # [2026-11-23] v2.1.26 → v2.1.27: 같은 날짜 거래의 처리 순서가 뒤바뀔 수 있던 버그 수정(정렬 고정).
 #  원인: pandas sort_values()의 기본 정렬(quicksort)은 값이 같은 행(같은 거래일자)의 원래 순서를
 #  보장하지 않는다. 거래이력이 약 60행을 넘으면 같은 날 "매수→매도"가 "매도→매수"로 뒤바뀌어
@@ -7208,7 +7213,8 @@ CANDLE_PERIOD_OPTIONS = {
 def _avg_cost_series(trade_df: pd.DataFrame, code: str) -> pd.DataFrame:
     """특정 종목코드의 '평균매입단가가 매매 시점마다 어떻게 바뀌었는지' 시계열로 반환.
     여러 계좌에 나눠 보유해도 전체를 합산한 하나의 평균단가로 계산한다(_replay_trade_ledger는
-    계좌별로 따로 관리하는데, 기술적분석 화면은 종목 단위 차트라 계좌 구분 없이 합산이 맞다).
+    계좌별로 따로 관리하는데, 기술적분석 화면은 종목 단위 차트라 계좌를 합친 하나의 값을 그린다 —
+    계좌별 평균단가를 각각 구한 뒤 현재 보유 중인 계좌들의 수량 가중평균으로 합산한다[v2.1.28]).
     전량 매도로 보유수량이 0이 되면 그 시점부터는 평균단가를 표시하지 않는다(청산 후 다시
     매수하면 그 시점의 매수가부터 새로 시작 — 옛 평균단가와 섞이면 안 되므로)."""
     if trade_df.empty:
@@ -7219,22 +7225,31 @@ def _avg_cost_series(trade_df: pd.DataFrame, code: str) -> pd.DataFrame:
     df["_dt"] = pd.to_datetime(df["거래일자"], errors="coerce")
     df = df.dropna(subset=["_dt"]).sort_values("_dt", kind="stable")  # [v2.1.27] 같은 날짜는 입력 순서 유지
 
-    qty_held = 0
-    avg_cost = 0.0
+    # [v2.1.28] 계좌별로 수량·평균단가를 따로 관리(_replay_trade_ledger와 같은 규칙) → 시점마다 보유 중인
+    # 계좌들의 수량 가중평균을 합산 평균단가로 사용. 전 계좌가 전량 매도되면 None(청산).
+    qty_by_acct = {}
+    avg_by_acct = {}
     points = []
     for _, row in df.iterrows():
+        acct = str(row.get("운용사", "")).strip()
         qty = int(_safe_num(row.get("거래수량", 0)))
         price = _safe_num(row.get("거래단가", 0))
         구분 = str(row.get("거래구분", "")).strip()
         if 구분 == "매수":
-            new_qty = qty_held + qty
-            avg_cost = (avg_cost * qty_held + price * qty) / new_qty if new_qty else price
-            qty_held = new_qty
+            prev_q = qty_by_acct.get(acct, 0)
+            new_q = prev_q + qty
+            avg_by_acct[acct] = (avg_by_acct.get(acct, 0.0) * prev_q + price * qty) / new_q if new_q else price
+            qty_by_acct[acct] = new_q
         elif 구분 == "매도":
-            qty_held = max(0, qty_held - qty)
-            if qty_held == 0:
-                avg_cost = 0.0
-        points.append({"Date": row["_dt"], "평균단가": avg_cost if qty_held > 0 else None})
+            qty_by_acct[acct] = max(0, qty_by_acct.get(acct, 0) - qty)
+            if qty_by_acct[acct] == 0:
+                avg_by_acct[acct] = 0.0
+        total_q = sum(q for q in qty_by_acct.values() if q > 0)
+        if total_q > 0:
+            combined = sum(avg_by_acct.get(a, 0.0) * q for a, q in qty_by_acct.items() if q > 0) / total_q
+        else:
+            combined = None
+        points.append({"Date": row["_dt"], "평균단가": combined})
 
     result = pd.DataFrame(points)
     # 해외(미국) 종목은 거래단가가 달러로 입력되므로, 캔들차트(이미 원화 환산됨)와 같은
