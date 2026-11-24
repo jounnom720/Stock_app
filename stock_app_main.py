@@ -57,7 +57,9 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.29"
+APP_VERSION = "v2.1.30"
+# [2026-11-24] v2.1.29 → v2.1.30: 대시보드 보유종목 당일 등락률이 어제 값으로 고정되던 문제 수정(get_day_change).
+#  국내 종목은 pykrx(평가금액과 같은 출처)로 먼저 조회, 야후는 대체용. 캐시 5분→60초, 오늘 데이터 미반영 시 기준일 안내 표시.
 # [2026-11-23] v2.1.28 → v2.1.29: 버전 번호만 변경(기능 변경 없음). 버전정보 시트에 이미 있던 v2.1.28 행(증권사 계좌 추가 반영)과
 #  번호가 겹쳐서, 아래 "내 평균단가" 수정 내용(원래 v2.1.28로 배포)을 v2.1.29로 올려 구분한다.
 # [2026-11-23] v2.1.27 → v2.1.28(→ 표기상 v2.1.29에 포함): 기술적 분석 차트의 "내 평균단가" 선 계산 수정(_avg_cost_series).
@@ -3270,6 +3272,25 @@ def _bar_date_str(idx_value) -> str:
     except Exception:
         return ""
 
+def _fetch_krx_current_and_prev(krx_code: str):
+    """[v2.1.30] pykrx(네이버 경유) 일봉에서 (현재가, 전일 종가 대비 등락률, 기준일)을 구한다.
+    마지막 행이 오늘 장중 값이면 현재가 기준 당일 등락률, 장 시작 전·휴장일이면 직전 거래일 등락률이
+    나오며 "date"에 그 기준일이 담긴다. 실패하거나 종가 2개 미만이면 None(→ 야후로 대체)."""
+    try:
+        today = datetime.now(KST).strftime("%Y%m%d")
+        from_date = (datetime.now(KST) - timedelta(days=10)).strftime("%Y%m%d")
+        df = krx_stock.get_market_ohlcv_by_date(from_date, today, krx_code)
+        df = df[df["종가"] > 0]
+        if len(df) >= 2:
+            cur = float(df["종가"].iloc[-1])
+            prev = float(df["종가"].iloc[-2])
+            if prev != 0:
+                return {"current": cur, "change_pct": (cur - prev) / prev * 100,
+                        "date": _bar_date_str(df.index[-1])}
+    except Exception as e:
+        logging.warning("KRX 등락률 조회 실패 [%s]: %s", krx_code, e)
+    return None
+
 def _fetch_current_and_prev_close(ticker_list: list) -> dict[str, dict]:
     """여러 티커의 (현재가, 전일종가) 기준 등락률을 일괄 조회하고, 실패한 티커만 개별 재시도.
     get_day_change()가 사용하는 핵심 로직.
@@ -3286,6 +3307,20 @@ def _fetch_current_and_prev_close(ticker_list: list) -> dict[str, dict]:
     종가 2개만 비교하므로 휴장일에는 직전 거래일의 등락률이 나온다 — 호출부가 이 날짜를 보고
     "기준일"을 표시할 수 있게 하기 위함(값 계산 방식 자체는 그대로)."""
     result = {}
+
+    # [v2.1.30] 국내 종목(.KS/.KQ)은 평가금액(get_prices)과 같은 출처인 pykrx(네이버 경유)를 먼저 쓴다.
+    # 야후는 한국 종목 시세가 늦게 반영되고 장 시작 직후엔 오늘 일봉이 아예 없어서, 어제 등락률이
+    # "당일 등락률"로 표시되던 문제가 있었다(2026-11-24 진단: 삼성전자 pykrx 189,600 vs 야후 177,500).
+    for t in ticker_list:
+        if t.endswith(".KS") or t.endswith(".KQ"):
+            info = _fetch_krx_current_and_prev(t.rsplit(".", 1)[0])
+            if info:
+                result[t] = info
+    yf_list = [t for t in ticker_list if t not in result]
+    if not yf_list:
+        return result
+    ticker_list = yf_list
+
     try:
         ticker_str = " ".join(ticker_list)
         data = yf.download(ticker_str, period="5d", progress=False, auto_adjust=True, threads=True)
@@ -3321,7 +3356,7 @@ def _fetch_current_and_prev_close(ticker_list: list) -> dict[str, dict]:
             logging.warning("개별 등락률 조회 실패 [%s]: %s", t, e)
     return result
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=60)  # [v2.1.30] 300→60초(평가금액 get_prices와 갱신 주기 통일)
 def get_day_change(tickers: tuple) -> dict[str, dict]:
     """보유종목 트리맵용 — 임의의 티커 목록에 대해 당일(전일 종가 대비) 등락률을 조회.
     st.cache_data는 list를 해시할 수 없으므로 tuple로 받음."""
@@ -6048,6 +6083,12 @@ def render_holdings_treemap(holdings_df: pd.DataFrame):
             f'</div>',
             unsafe_allow_html=True,
         )
+
+    # [v2.1.30] 등락률이 "오늘"이 아닌 날짜 기준이면 기준일을 알려준다(장 시작 전·휴장일 등).
+    _dc_dates = sorted({str(v.get("date", "")) for v in day_change.values() if v and v.get("date")})
+    _today_str = datetime.now(KST).strftime("%Y-%m-%d")
+    if _dc_dates and _dc_dates[-1] != _today_str:
+        st.caption(f"ℹ️ 등락률 기준일: {_dc_dates[-1]} 종가 대비 (오늘 거래 데이터가 아직 반영되지 않았습니다)")
 
     view_mode = st.radio(
         "보기 방식", ["트리맵", "순위"], horizontal=True,
