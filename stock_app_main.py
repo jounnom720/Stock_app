@@ -57,7 +57,11 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.30"
+APP_VERSION = "v2.1.31"
+# [2026-11-26] v2.1.30 → v2.1.31: 체험(시연) 모드 추가 — 지인에게 링크만으로 앱 화면을 보여주기 위한 기능.
+#  Streamlit Secrets에 `[demo]` 섹션의 `enabled = true`가 있는 별도 배포에서만 켜진다(운영 앱은 설정이 없어 변화 없음).
+#  켜지면 ① 로그인 없이 "체험 사용자"로 자동 입장 ② 구글시트 대신 demo_data.py의 가상 데이터를 읽음
+#  ③ 저장·수정·삭제 차단 ④ 관리자 메뉴·로그아웃 숨김 ⑤ 화면 상단에 체험용 안내 표시.
 # [2026-11-24] v2.1.29 → v2.1.30: 대시보드 보유종목 당일 등락률이 어제 값으로 고정되던 문제 수정(get_day_change).
 #  국내 종목은 pykrx(평가금액과 같은 출처)로 먼저 조회, 야후는 대체용. 캐시 5분→60초, 오늘 데이터 미반영 시 기준일 안내 표시.
 # [2026-11-23] v2.1.28 → v2.1.29: 버전 번호만 변경(기능 변경 없음). 버전정보 시트에 이미 있던 v2.1.28 행(증권사 계좌 추가 반영)과
@@ -744,6 +748,9 @@ def _render_import_preview_and_save(parsed_df: pd.DataFrame, trade_df: pd.DataFr
         # [2026-10-26, v2.1.20] 묶음 되돌리기용 표시 — 이번 저장분 전체에 같은 비고를 붙인다.
         batch_tag = f"{IMPORT_BATCH_PREFIX}{datetime.now(KST):%Y-%m-%d %H:%M:%S}"
         to_save["비고"] = batch_tag
+        if _is_demo_mode():
+            st.info(DEMO_WRITE_MSG)
+            return
         spreadsheet = get_spreadsheet(st.session_state.get("spreadsheet_id", ""))
         if spreadsheet is None:
             st.error("개인 시트를 열지 못했습니다. 잠시 후 다시 시도해주세요.")
@@ -809,6 +816,8 @@ def delete_import_batch(spreadsheet_id: str, note: str, account: str, expected_c
     다르면 아무것도 지우지 않고 중단한다(그사이 시트가 바뀌어 엉뚱한 행을 지우는 것 방지).
     모든 삭제는 batch_update 한 번으로 보낸다 — 구글 API가 요청 묶음을 한꺼번에 처리하므로
     일부만 지워진 채 멈추는 일이 없다. 아래쪽 행부터 지워 행 번호가 밀리지 않게 한다."""
+    if _is_demo_mode():
+        return False, DEMO_WRITE_MSG
     spreadsheet = get_spreadsheet(spreadsheet_id)
     if spreadsheet is None:
         return False, "개인 시트를 열지 못했습니다. 잠시 후 다시 시도해주세요."
@@ -1080,6 +1089,32 @@ SHEET_NAMES = {
     "월별자산스냅샷":  "월별자산스냅샷",
     "현금출납내역":    "현금출납내역",
 }
+
+DEMO_WRITE_MSG = "🧪 체험용 앱이라 저장·수정·삭제는 지원하지 않습니다. (화면 구경용이며 입력한 내용은 남지 않습니다)"
+
+def _is_demo_mode() -> bool:
+    """[v2.1.31] 체험(시연) 모드 여부. Secrets에 [demo] enabled = true 가 있을 때만 True.
+    Secrets 파일이 없거나 섹션이 없으면 항상 False(운영 앱 기본값)."""
+    try:
+        return bool(st.secrets.get("demo", {}).get("enabled", False))
+    except Exception:
+        return False
+
+def _demo_load_all_data():
+    """[v2.1.31] 체험 모드용 데이터 — 구글시트를 읽지 않고 demo_data.py의 가상 데이터를 반환한다.
+    거래 단가는 현재 시세 기준으로 역산하므로(수익률이 비현실적으로 나오지 않게) 시세를 먼저 조회한다."""
+    import demo_data  # 체험 모드에서만 불러온다(운영 앱에서는 이 파일이 쓰이지 않음)
+    tickers = tuple(sorted({get_asset_ticker(c) for c in demo_data.demo_codes() if get_asset_ticker(c)}))
+    price_by_code = {}
+    try:
+        prices, _ = get_prices(tickers) if tickers else ({}, None)
+        for c in demo_data.demo_codes():
+            v = prices.get(get_asset_ticker(c))
+            if v:
+                price_by_code[c] = float(v)
+    except Exception as e:
+        logging.warning("체험 모드 시세 조회 실패(대체 가격 사용): %s", e)
+    return demo_data.build_demo_frames(price_by_code)
 
 @st.cache_resource(ttl=60)
 def get_gspread_client():
@@ -1426,6 +1461,8 @@ def apply_sheet_formatting(spreadsheet_id: str) -> tuple[bool, str]:
     1) 날짜 계열 컬럼의 셀 '값' 자체(텍스트/날짜 혼재)를 먼저 통일하고,
     2) 그 다음 표시형식(폰트·정렬·숫자서식)을 적용한다. 순서가 바뀌면 텍스트로 남아있던
     날짜 셀에는 서식만 입혀지고 실제 값은 그대로 텍스트로 남아 혼재가 해결되지 않는다."""
+    if _is_demo_mode():
+        return False, DEMO_WRITE_MSG
     try:
         spreadsheet = get_spreadsheet(spreadsheet_id)
         if spreadsheet is None:
@@ -1588,6 +1625,8 @@ def get_spreadsheet(spreadsheet_id: str):
     """사용자 개인 자산 시트를 연다.
     v2.0부터는 서비스 계정이 아니라 로그인한 사용자 본인의 OAuth 자격증명으로 접근한다
     (drive.file 스코프 특성상 서비스 계정에는 애초에 접근 권한이 없음)."""
+    if _is_demo_mode():
+        return None  # [v2.1.31] 체험 모드에서는 어떤 구글시트도 열지 않는다
     client = get_user_gspread_client()
     if client is None:
         return None
@@ -4381,6 +4420,8 @@ div[class*="st-key-main_menu_tabs"] label:has(input:checked) p {
 # ============================================================
 @st.cache_data(ttl=30)
 def load_all_data(spreadsheet_id: str):
+    if _is_demo_mode():
+        return _demo_load_all_data()  # [v2.1.31] 체험 모드: 구글시트 대신 가상 데이터
     trade_df     = load_sheet("거래이력", spreadsheet_id)
     nonstock_df  = load_sheet("비주식자산", spreadsheet_id)
     monthly_df   = load_sheet("월별자산스냅샷", spreadsheet_id)
@@ -4396,6 +4437,8 @@ def save_monthly_snapshot(spreadsheet_id: str, yearmonth: str, principal, eval_a
     같은 년월(yearmonth, 'YYYY-MM' 형식) 행이 이미 있으면 그 값을 덮어쓰고, 없으면 새 줄로 추가한다.
     거래이력을 기반으로 자동 계산해서 넣는 게 아니라, 호출된 시점의 통합원금/통합평가금액을
     그대로 한 줄의 '기록'으로 남기는 방식이다 (원래 이 시트의 성격 — 월말 스냅샷 — 을 그대로 유지)."""
+    if _is_demo_mode():
+        return False, DEMO_WRITE_MSG
     try:
         spreadsheet = get_spreadsheet(spreadsheet_id)
         if spreadsheet is None:
@@ -5904,12 +5947,16 @@ def main(spreadsheet_id: str):
     with col_time:
         st.markdown(f"<div style='text-align:right;color:gray;font-size:0.8rem;padding-top:1rem'>{now_kst()} 기준</div>",
                     unsafe_allow_html=True)
-        if st.button("로그아웃", key="logout_btn"):
+        if not _is_demo_mode() and st.button("로그아웃", key="logout_btn"):  # [v2.1.31] 체험 모드는 로그인이 없어 숨김
             for k in ("logged_in", "user_name", "user_email", "spreadsheet_id", "oauth_credentials", "is_admin",
                       "morning_briefing_shown"):
                 st.session_state.pop(k, None)
             st.query_params.clear()
             st.rerun()
+
+    if _is_demo_mode():
+        st.info("🧪 **체험용 화면입니다.** 보이는 자산·거래 내역은 모두 가상의 예시이며 저장되지 않습니다. "
+                "종목 시세와 차트는 실제 시장 데이터입니다.")
 
     # 관리자 메뉴는 상단 메인 탭의 "🔧 관리자 메뉴"(데이터 관리 바로 옆)에서 진입한다
     # (관리자 계정으로 로그인했을 때만 이 탭 자체가 목록에 추가됨 — MAIN_TABS 구성 부분 참고).
@@ -8064,6 +8111,14 @@ if __name__ == "__main__" or True:
     # 그마저 비어있으면(서버 재시작 등) 2순위로 화이트리스트 시트에 저장해둔 refresh_token으로
     # 브라우저 상호작용 없이 조용히 재로그인을 시도한다. 이 refresh_token 자체가 없거나
     # 만료/취소된 사용자만 결국 로그인 화면에서 버튼을 다시 눌러야 한다.
+    if _is_demo_mode() and not st.session_state.get("logged_in"):
+        # [v2.1.31] 체험 모드: 로그인 없이 가상 사용자로 자동 입장(구글 계정·화이트리스트와 무관)
+        st.session_state["logged_in"] = True
+        st.session_state["user_name"] = "체험 사용자"
+        st.session_state["user_email"] = "demo@example.com"
+        st.session_state["spreadsheet_id"] = "DEMO"
+        st.session_state["is_admin"] = False
+
     if not st.session_state.get("logged_in"):
         token = st.query_params.get("t")
         if token:
