@@ -57,7 +57,11 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.31"
+APP_VERSION = "v2.1.32"
+# [2026-11-30] v2.1.31 → v2.1.32: 시세 출처·기준일 표시 강화(John 제보: 새로고침 후에도 실시간 시세가 안 맞음).
+#  ① 종목별 시세 출처(pykrx/야후)와 마지막 일봉 날짜를 함께 기록(_get_prices_detail) — get_prices()는 기존 반환값 그대로.
+#  ② 장중인데 오늘 데이터가 없는 종목, 야후로 대체된 종목(지연 가능)을 대시보드 상단에 경고로 표시.
+#  ③ 관리자 시세 진단 패널에 pykrx 기준일·라이브러리 버전 표시. 시세 값 자체의 조회 방식은 바꾸지 않음.
 # [2026-11-26] v2.1.30 → v2.1.31: 체험(시연) 모드 추가 — 지인에게 링크만으로 앱 화면을 보여주기 위한 기능.
 #  Streamlit Secrets에 `[demo]` 섹션의 `enabled = true`가 있는 별도 배포에서만 켜진다(운영 앱은 설정이 없어 변화 없음).
 #  켜지면 ① 로그인 없이 "체험 사용자"로 자동 입장 ② 구글시트 대신 demo_data.py의 가상 데이터를 읽음
@@ -2285,6 +2289,20 @@ def show_login():
 # ============================================================
 # 실시간 시세 조회
 # ============================================================
+def _fetch_krx_stock_price_dated(krx_code: str):
+    """[v2.1.32] _fetch_krx_stock_price와 같은 조회인데 마지막 일봉의 날짜("YYYY-MM-DD")도 함께 반환한다.
+    반환: (현재가 또는 None, 기준일 문자열 — 조회 실패 시 빈 문자열)."""
+    try:
+        today = datetime.now(KST).strftime("%Y%m%d")
+        from_date = (datetime.now(KST) - timedelta(days=10)).strftime("%Y%m%d")
+        df = krx_stock.get_market_ohlcv_by_date(from_date, today, krx_code)
+        df = df[df["종가"] > 0]
+        if not df.empty:
+            return float(df["종가"].iloc[-1]), _bar_date_str(df.index[-1])
+    except Exception as e:
+        logging.warning("KRX 종목 시세 조회 실패 [%s]: %s", krx_code, e)
+    return None, ""
+
 def _fetch_krx_stock_price(krx_code: str):
     """개별 종목의 현재가를 pykrx로 조회 (adjusted=True 기본값 사용).
     [정정] 주석에 'KRX 원천 데이터로 직접 조회'라고 되어 있었는데 정확하지 않다. pykrx는
@@ -3225,8 +3243,14 @@ _YF_SPARK_TICKERS = {
 }
 _KRX_SPARK_CODES = {"코스피": ("1001", "^KS11"), "코스닥": ("2001", "^KQ11")}
 
-@st.cache_data(ttl=60)
 def get_prices(tickers: tuple) -> tuple[dict[str, float], str | None]:
+    """현재가 조회(기존 호출부 호환용 래퍼). 실제 조회와 60초 캐시는 _get_prices_detail()이 맡는다.
+    반환값은 예전과 같은 (시세 딕셔너리, 조회 시각)이다."""
+    prices, fetched_at, _meta = _get_prices_detail(tickers)
+    return prices, fetched_at
+
+@st.cache_data(ttl=60)
+def _get_prices_detail(tickers: tuple) -> tuple[dict[str, float], str | None, dict]:
     """현재가 조회. 국내 종목(.KS/.KQ)은 KRX 원천 데이터(pykrx)를 우선 쓰고, 실패하거나
     국내 종목이 아닌 티커만 야후 파이낸스로 조회한다. 해외(미국) 종목은 야후에서 받은
     달러 가격을 현재 환율로 원화 환산해서 저장한다 — 이 함수를 거쳐 나온 값은 항상 원화
@@ -3244,8 +3268,10 @@ def get_prices(tickers: tuple) -> tuple[dict[str, float], str | None]:
     언제 조회됐는지"가 데이터와 함께 정확히 전달된다.
     """
     if not tickers:
-        return {}, None
+        return {}, None, {}
     prices = {}
+    # [v2.1.32] 종목별 시세 출처와 기준일 — {티커: {"source": "pykrx"|"yahoo", "date": "YYYY-MM-DD"}}
+    meta = {}
     ticker_list = list(tickers)
 
     # 1차: 국내 종목은 KRX 원천 데이터로 직접 조회 (가장 신뢰도 높음)
@@ -3255,14 +3281,15 @@ def get_prices(tickers: tuple) -> tuple[dict[str, float], str | None]:
         if t.endswith(".KS") or t.endswith(".KQ"):
             krx_code = t.rsplit(".", 1)[0]
         if krx_code:
-            price = _fetch_krx_stock_price(krx_code)
+            price, bar_date = _fetch_krx_stock_price_dated(krx_code)
             if price is not None:
                 prices[t] = price
+                meta[t] = {"source": "pykrx", "date": bar_date}
                 continue
         yf_fallback_needed.append(t)
 
     if not yf_fallback_needed:
-        return prices, now_kst()
+        return prices, now_kst(), meta
 
     # 2차: KRX 조회에 실패했거나 국내 종목이 아닌 티커는 야후에서 일괄 조회
     try:
@@ -3291,7 +3318,11 @@ def get_prices(tickers: tuple) -> tuple[dict[str, float], str | None]:
         except Exception as e:
             logging.warning("개별 시세 조회 실패 [%s]: %s", t, e)
 
-    return prices, now_kst()
+    for t in yf_fallback_needed:
+        if t in prices:
+            meta[t] = {"source": "yahoo", "date": ""}
+
+    return prices, now_kst(), meta
 
 def get_current_price(code: str, prices: dict) -> float | None:
     ticker = get_asset_ticker(code)
@@ -4917,7 +4948,7 @@ def render_admin_panel():
                     if st.button("⏱️ 시세 지연 진단 실행", key="admin_price_diag_run", width="stretch"):
                         code = diag_code.strip()
                         with st.spinner("두 소스에서 동시 조회 중..."):
-                            krx_price = _fetch_krx_stock_price(code)
+                            krx_price, krx_bar_date = _fetch_krx_stock_price_dated(code)
                             t1 = now_kst()
                             yf_price = None
                             try:
@@ -4933,13 +4964,18 @@ def render_admin_panel():
                         d1, d2 = st.columns(2)
                         with d1:
                             st.metric("pykrx (네이버 경유)", f"{krx_price:,.0f}원" if krx_price else "조회 실패")
-                            st.caption(f"조회 완료 시각: {t1}")
+                            st.caption(f"조회 완료 시각: {t1} · 일봉 기준일: {krx_bar_date or '확인 불가'}")
                         with d2:
                             st.metric("야후 파이낸스", f"{yf_price:,.0f}원" if yf_price else "조회 실패")
                             st.caption(f"조회 완료 시각: {t2}")
                         if krx_price and yf_price:
                             diff = krx_price - yf_price
                             st.caption(f"두 소스 차이: {diff:+,.0f}원 ({diff/yf_price*100:+.2f}%)")
+                        try:
+                            from importlib.metadata import version as _pkg_version
+                            st.caption(f"라이브러리 버전 — pykrx {_pkg_version('pykrx')} · yfinance {_pkg_version('yfinance')}")
+                        except Exception:
+                            pass
                         st.caption(
                             "⚠ 이 화면의 값도 지금 이 순간의 스냅샷일 뿐입니다. 증권사 앱에 뜬 실제가와 "
                             "비교해서 어느 소스가 더 가까운지, 시간이 지나도 계속 벌어지는지 확인해주세요."
@@ -6005,6 +6041,29 @@ def main(spreadsheet_id: str):
     _price_notice_box = st.container()  # [v2.1.23] 위와 같은 이유로 위치 고정
     if tickers and not prices:
         _price_notice_box.warning("⚠ 실시간 시세 조회에 실패했습니다. 잠시 후 '시세 새로고침'을 눌러주세요. (yfinance 서버 응답 없음)")
+    elif tickers:
+        # [v2.1.32] 시세 출처·기준일 점검 — 값이 낡았을 수 있는 종목을 눈에 띄게 알려준다.
+        try:
+            _meta = _get_prices_detail(tuple(tickers))[2]
+            _name_by_ticker = {}
+            for _, _r in holdings_df.iterrows():
+                _name_by_ticker[get_asset_ticker(str(_r.get("종목코드", "")))] = str(_r.get("종목명", ""))
+            _yahoo_names = [_name_by_ticker.get(t, t) for t, m in _meta.items() if m.get("source") == "yahoo"]
+            if _yahoo_names:
+                _price_notice_box.warning(
+                    "⚠ 다음 종목은 네이버 시세 조회에 실패해 야후로 대체했습니다. 야후는 한국 종목 시세가 늦게 "
+                    "반영될 수 있어 실제와 다를 수 있습니다: " + ", ".join(_yahoo_names))
+            _status = get_market_day_status()
+            if _status.get("상태") == "장중" and _status.get("휴장") is not True:
+                _today_s = datetime.now(KST).strftime("%Y-%m-%d")
+                _stale = [(_name_by_ticker.get(t, t), m.get("date", "")) for t, m in _meta.items()
+                          if m.get("source") == "pykrx" and m.get("date") and m.get("date") != _today_s]
+                if _stale:
+                    _price_notice_box.warning(
+                        "⚠ 장중인데 아래 종목은 오늘 거래 데이터가 아직 반영되지 않아 직전 거래일 종가가 표시 중일 수 있습니다: "
+                        + ", ".join(f"{n}(기준 {d})" for n, d in _stale))
+        except Exception as e:
+            logging.warning("시세 출처 점검 실패: %s", e)
 
     # ──────────────────────────────────────────────
     # 탭 구성
