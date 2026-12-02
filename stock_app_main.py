@@ -57,7 +57,8 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.32"
+APP_VERSION = "v2.1.33"
+# [2026-12-02] v2.1.32 → v2.1.33: 보유 종목 상세 화면의 보기 방식 기본값을 "카드형" → "표"로 변경(John 요청). 선택지는 그대로.
 # [2026-11-30] v2.1.31 → v2.1.32: 시세 출처·기준일 표시 강화(John 제보: 새로고침 후에도 실시간 시세가 안 맞음).
 #  ① 종목별 시세 출처(pykrx/야후)와 마지막 일봉 날짜를 함께 기록(_get_prices_detail) — get_prices()는 기존 반환값 그대로.
 #  ② 장중인데 오늘 데이터가 없는 종목, 야후로 대체된 종목(지연 가능)을 대시보드 상단에 경고로 표시.
@@ -6941,7 +6942,7 @@ def render_holdings(holdings_df, prices, nonstock_df=None, 시세기준시각=No
     table_df = pd.DataFrame(table_rows)
 
     st.markdown('<div class="ui-gap-md"></div>', unsafe_allow_html=True)
-    보기방식 = st.radio("보기 방식", ["카드형", "표"], horizontal=True, key="holding_view_mode")
+    보기방식 = st.radio("보기 방식", ["표", "카드형"], horizontal=True, key="holding_view_mode")  # [v2.1.33] 기본값을 표로(첫 번째 항목이 기본)
 
     _acct_order = sorted(holdings_df["계좌"].unique().tolist()) if not holdings_df.empty else []
 
