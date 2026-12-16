@@ -10,6 +10,7 @@
 import streamlit as st
 import pandas as pd
 import re
+import math  # 수수료·거래세 원 미만 절사용 (v2.1.34)
 import numpy as np
 import gspread
 import yfinance as yf
@@ -57,7 +58,11 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.33"
+APP_VERSION = "v2.1.34"
+# [2026-12-16] v2.1.33 → v2.1.34: 수수료·증권거래세를 실현손익에 반영(John 요청, 혼합 방식).
+#  ① "수수료설정" 시트(계좌별 매수·매도 수수료율, 주식·ETF 거래세율)로 자동 계산 ② 거래이력의 선택 열 "수수료"·"거래세"에
+#  금액을 적으면 그 거래만 직접 입력 값을 우선 적용 ③ 설정·직접 입력이 없는 계좌는 이전과 같은 숫자.
+#  평균단가·매입금액은 그대로이고 실현손익과 누적 총손익에만 반영. 실현손익 화면의 "💸 수수료·세금 반영 설정"에서 시트 생성.
 # [2026-12-02] v2.1.32 → v2.1.33: 보유 종목 상세 화면의 보기 방식 기본값을 "카드형" → "표"로 변경(John 요청). 선택지는 그대로.
 # [2026-11-30] v2.1.31 → v2.1.32: 시세 출처·기준일 표시 강화(John 제보: 새로고침 후에도 실시간 시세가 안 맞음).
 #  ① 종목별 시세 출처(pykrx/야후)와 마지막 일봉 날짜를 함께 기록(_get_prices_detail) — get_prices()는 기존 반환값 그대로.
@@ -1175,6 +1180,7 @@ COLUMN_FORMAT_RULES = {
     "거래이력": {
         "거래일자": "date", "운용사": "text", "종목코드": "text", "종목명": "text",
         "거래구분": "text", "거래수량": "number", "거래단가": "money", "비고": "text_left",
+        "수수료": "money", "거래세": "money",  # [v2.1.34] 선택 열 — 비워두면 요율로 자동 계산
     },
     "비주식자산": {
         "계좌": "text", "자산군": "text", "상품명": "text", "원금": "money",
@@ -1190,6 +1196,11 @@ COLUMN_FORMAT_RULES = {
     },
     "현금출납내역": {
         "날짜": "date", "계좌": "text", "구분": "text", "금액": "money", "사유": "text_left",
+    },
+    # [v2.1.34] 요율(%)은 소수(0.015 등)라서 숫자 서식을 건드리지 않는 'text'(가운데 정렬만)로 둔다
+    "수수료설정": {
+        "운용사": "text", "매수수수료율(%)": "text", "매도수수료율(%)": "text",
+        "주식 거래세율(%)": "text", "ETF 거래세율(%)": "text",
     },
 }
 
@@ -3513,9 +3524,77 @@ def validate_trade_df(trade_df: pd.DataFrame) -> list:
     return warnings_list
 
 # ============================================================
+# 수수료·거래세 (v2.1.34) — 혼합 방식: 요율 자동 계산 + 거래별 직접 입력(덮어쓰기)
+# ============================================================
+# 평균단가·보유 화면의 매입금액은 그대로 두고(수수료 미포함), 실현손익과 그 합계(누적 총손익)에만 반영한다.
+#   실현손익 = 매도금액 − 매입금액 − (매수 수수료 배분 + 매도 수수료 + 증권거래세)
+# 비용을 정하는 규칙(거래 한 건마다):
+#   ① 거래이력의 "수수료"·"거래세" 열에 값이 있으면(0 포함) 그 값을 그대로 쓴다(직접 입력).
+#   ② 비어 있으면 "수수료설정" 시트의 해당 계좌 요율로 자동 계산한다(국내 종목만, 원 미만 절사).
+#   ③ 설정 행도 직접 입력도 없으면 비용 0 — 이전 버전과 완전히 같은 숫자가 나온다.
+FEE_SETTINGS_SHEET = "수수료설정"
+FEE_SETTINGS_HEADERS = ["운용사", "매수수수료율(%)", "매도수수료율(%)", "주식 거래세율(%)", "ETF 거래세율(%)"]
+DEFAULT_STOCK_TAX_PCT = 0.20   # 2026년 기준: 코스피(거래세 0.05%+농특세 0.15%)·코스닥(0.20%) 모두 합계 0.20%
+DEFAULT_ETF_TAX_PCT = 0.0      # 국내 상장 ETF는 매도 시 증권거래세가 붙지 않는다
+FEE_OVERRIDE_COLUMNS = ["수수료", "거래세"]
+
+def _opt_amount(val):
+    """빈 칸·하이픈이면 None(=직접 입력 안 함), 숫자(쉼표·% 허용)면 float, 변환 불가면 None."""
+    s = str(val).strip().replace(",", "").replace("%", "")
+    if s in ("", "-", "nan", "None"):
+        return None
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return None
+
+def _parse_fee_rules(fee_df) -> dict:
+    """'수수료설정' 시트 → {계좌: {"buy_fee","sell_fee","stock_tax","etf_tax"}} (모두 % 단위).
+    값이 비어 있으면 수수료율은 0, 거래세율은 법정 기본값을 쓴다."""
+    rules = {}
+    if fee_df is None or fee_df.empty or "운용사" not in fee_df.columns:
+        return rules
+    for _, r in fee_df.iterrows():
+        account = str(r.get("운용사", "")).strip()
+        if not account:
+            continue
+        def _pct(col, default):
+            v = _opt_amount(r.get(col, ""))
+            return default if v is None else max(0.0, v)
+        rules[account] = {
+            "buy_fee": _pct("매수수수료율(%)", 0.0),
+            "sell_fee": _pct("매도수수료율(%)", 0.0),
+            "stock_tax": _pct("주식 거래세율(%)", DEFAULT_STOCK_TAX_PCT),
+            "etf_tax": _pct("ETF 거래세율(%)", DEFAULT_ETF_TAX_PCT),
+        }
+    return rules
+
+def _active_fee_rules() -> dict:
+    """현재 사용자의 수수료 요율(화면 실행 때 세션에 올려둔 값). 없으면 빈 dict(=비용 미반영)."""
+    try:
+        return dict(st.session_state.get("fee_rules", {}) or {})
+    except Exception:
+        return {}
+
+def _calc_trade_cost(row, rule, code: str, name: str, side: str, amount: float):
+    """거래 1건의 (수수료, 증권거래세) 원 단위. 규칙은 위 주석 참고. 거래세는 매도에만 붙는다."""
+    fee_override = _opt_amount(row.get("수수료", ""))
+    tax_override = _opt_amount(row.get("거래세", ""))
+    auto_fee = auto_tax = 0.0
+    if rule and get_asset_market(code) == "KR" and amount > 0:
+        fee_rate = rule["buy_fee"] if side == "매수" else rule["sell_fee"]
+        auto_fee = math.floor(round(amount * fee_rate / 100, 6))
+        if side == "매도":
+            tax_rate = rule["etf_tax"] if get_asset_type(code, name) == "ETF" else rule["stock_tax"]
+            auto_tax = math.floor(round(amount * tax_rate / 100, 6))
+    fee = auto_fee if fee_override is None else max(0.0, fee_override)
+    tax = 0.0 if side != "매도" else (auto_tax if tax_override is None else max(0.0, tax_override))
+    return fee, tax
+
+# ============================================================
 # 평균매입가 재생 (단일 로직 — calc_holdings·calc_realized_pnl이 공유)
 # ============================================================
-def _replay_trade_ledger(trade_df: pd.DataFrame):
+def _replay_trade_ledger(trade_df: pd.DataFrame, fee_rules=None):
     """거래이력을 시간순으로 한 번 재생하며 계좌+종목코드별 평균매입단가·보유수량을 계산.
 
     이전에는 calc_holdings()와 calc_realized_pnl()이 각각 독립적으로 평균매입가
@@ -3526,6 +3605,8 @@ def _replay_trade_ledger(trade_df: pd.DataFrame):
     Returns:
         (sell_events, final_state)
         - sell_events: 매도 발생 시점마다의 상세 정보 리스트 (calc_realized_pnl이 사용)
+          [v2.1.34] "매수수수료"(매도분에 배분된 매수 수수료)·"매도수수료"·"거래세"도 함께 담는다.
+          fee_rules가 없으면 세션의 수수료설정을 쓰고, 설정·직접 입력이 모두 없으면 전부 0이다.
         - final_state: {(계좌, 종목코드): {"종목명","보유수량","평균단가"}} 최종 보유 현황 (calc_holdings가 사용)
     """
     if trade_df.empty:
@@ -3537,8 +3618,11 @@ def _replay_trade_ledger(trade_df: pd.DataFrame):
 
     qty_held = {}
     avg_cost = {}
+    fee_avg = {}   # [v2.1.34] 주당 평균 매수 수수료(평균단가와 같은 방식으로 이동평균)
     names = {}
     sell_events = []
+    if fee_rules is None:
+        fee_rules = _active_fee_rules()
 
     for _, row in df.iterrows():
         code = str(row.get("종목코드", "")).strip()
@@ -3556,6 +3640,9 @@ def _replay_trade_ledger(trade_df: pd.DataFrame):
             prev_avg = avg_cost.get(key, 0.0)
             new_qty = prev_qty + qty
             new_avg = (prev_avg * prev_qty + price * qty) / new_qty if new_qty else price
+            buy_fee, _ = _calc_trade_cost(row, fee_rules.get(account), code, name, "매수", price * qty)
+            prev_fee_avg = fee_avg.get(key, 0.0)
+            fee_avg[key] = (prev_fee_avg * prev_qty + buy_fee) / new_qty if new_qty else buy_fee
             qty_held[key] = new_qty
             avg_cost[key] = new_avg
         elif 구분 == "매도":
@@ -3563,10 +3650,15 @@ def _replay_trade_ledger(trade_df: pd.DataFrame):
             prev_avg = avg_cost.get(key, price)
             # 보유수량을 초과하는 매도는 실현손익 계산에서 초과분을 제외 (데이터 입력 오류로 인한 손익 부풀림 방지)
             effective_qty = min(qty, prev_qty) if prev_qty > 0 else 0
+            # [v2.1.34] 수수료·거래세 — 초과분을 뺀 실제 정산 수량 비율만큼만 비용으로 인정
+            sell_fee, sell_tax = _calc_trade_cost(row, fee_rules.get(account), code, name, "매도", price * qty)
+            ratio = (effective_qty / qty) if qty else 0.0
             sell_events.append({
                 "거래일자": date_, "계좌": account, "종목코드": code, "종목명": name,
                 "매도수량": qty, "매도단가": price, "평균매입단가": prev_avg,
                 "effective_qty": effective_qty,
+                "매수수수료": fee_avg.get(key, 0.0) * effective_qty,
+                "매도수수료": sell_fee * ratio, "거래세": sell_tax * ratio,
             })
             qty_held[key] = max(0, prev_qty - qty)
             # 매도 후에도 남은 수량의 평균단가 자체는 변하지 않음 (평균매입가법 원칙)
@@ -3616,6 +3708,7 @@ def calc_holdings(trade_df: pd.DataFrame) -> pd.DataFrame:
 # ============================================================
 def calc_realized_pnl(trade_df: pd.DataFrame) -> pd.DataFrame:
     """매도 건별 실현손익을 평균매입가법으로 계산하는 단일 함수.
+    [v2.1.34] 수수료·거래세가 설정(또는 직접 입력)돼 있으면 실현손익에서 빼고 "수수료·세금" 열에 보여준다.
     주식/ETF 전체가 이 함수 하나만 거쳐가므로 화면마다 다른 숫자가 나올 수 없다.
     (_replay_trade_ledger 공유 로직 사용)
     해외(미국) 종목은 매도단가·평균매입단가 모두 원래 통화(달러) 그대로 계산한 뒤, 그
@@ -3632,21 +3725,118 @@ def calc_realized_pnl(trade_df: pd.DataFrame) -> pd.DataFrame:
         매입금액 = ev["effective_qty"] * ev["평균매입단가"]
         평균매입단가 = ev["평균매입단가"]
         매도단가 = ev["매도단가"]
+        비용 = ev.get("매수수수료", 0.0) + ev.get("매도수수료", 0.0) + ev.get("거래세", 0.0)
         if get_asset_market(ev["종목코드"]) == "US":
             rate = get_usd_krw_rate_safe()
             매도금액 *= rate
             매입금액 *= rate
             평균매입단가 *= rate
             매도단가 *= rate
-        실현손익 = 매도금액 - 매입금액
+            비용 *= rate  # 해외 종목에 직접 입력한 수수료는 거래단가와 같은 통화(달러)로 본다
+        실현손익 = 매도금액 - 매입금액 - 비용
         realized_rows.append({
             "거래일자": ev["거래일자"], "계좌": ev["계좌"], "종목코드": ev["종목코드"], "종목명": ev["종목명"],
             "매도수량": ev["매도수량"], "매도단가": round(매도단가), "평균매입단가": round(평균매입단가),
             "매도금액": round(매도금액), "매입금액": round(매입금액),
+            "수수료·세금": round(비용),
             "실현손익": round(실현손익),
         })
 
     return pd.DataFrame(realized_rows)
+
+# ============================================================
+# 수수료설정 시트 읽기·만들기·화면 (v2.1.34)
+# ============================================================
+@st.cache_data(ttl=30)
+def load_fee_rules(spreadsheet_id: str) -> dict:
+    """'수수료설정' 시트를 읽어 계좌별 요율 dict로 반환. 시트가 없으면 {}(=비용 미반영). 체험 모드도 {}."""
+    if _is_demo_mode():
+        return {}
+    return _parse_fee_rules(load_sheet_optional(FEE_SETTINGS_SHEET, spreadsheet_id))
+
+def setup_fee_settings(spreadsheet_id: str, accounts: list) -> tuple[bool, str]:
+    """① '수수료설정' 탭을 만들고(있으면 그대로 둠) 아직 없는 계좌 행을 기본값으로 추가한다.
+    ② '거래이력' 헤더 끝에 '수수료'·'거래세' 열이 없으면 덧붙인다(기존 셀·열 순서는 건드리지 않음).
+    기본값은 수수료율 0·주식 거래세율 0.20·ETF 0 — 수수료율은 증권사마다 달라서 사용자가 시트에서 직접 고친다."""
+    if _is_demo_mode():
+        return False, DEMO_WRITE_MSG
+    spreadsheet = get_spreadsheet(spreadsheet_id)
+    if spreadsheet is None:
+        return False, "개인 시트를 열지 못했습니다. 잠시 후 다시 시도해주세요."
+    try:
+        try:
+            ws = _call_with_retry(spreadsheet.worksheet, FEE_SETTINGS_SHEET)
+        except gspread.exceptions.WorksheetNotFound:
+            ws = _call_with_retry(spreadsheet.add_worksheet, title=FEE_SETTINGS_SHEET, rows=50,
+                                  cols=len(FEE_SETTINGS_HEADERS) + 1)
+            _call_with_retry(ws.update, range_name="A1", values=[FEE_SETTINGS_HEADERS])
+        existing = {str(v).strip() for v in _call_with_retry(ws.col_values, 1)[1:]}
+        new_rows = [[a, 0, 0, DEFAULT_STOCK_TAX_PCT, DEFAULT_ETF_TAX_PCT]
+                    for a in accounts if a and a not in existing]
+        if new_rows:
+            _call_with_retry(ws.append_rows, new_rows, value_input_option="USER_ENTERED")
+
+        tws = _call_with_retry(spreadsheet.worksheet, "거래이력")
+        header = [str(h).strip() for h in _call_with_retry(tws.row_values, 1)]
+        missing = [c for c in FEE_OVERRIDE_COLUMNS if c not in header]
+        if missing:
+            start_col = len(header) + 1
+            need_cols = start_col + len(missing) - 1
+            if tws.col_count < need_cols:
+                _call_with_retry(tws.add_cols, need_cols - tws.col_count)
+            _call_with_retry(tws.update, range_name=gspread.utils.rowcol_to_a1(1, start_col), values=[missing])
+        load_fee_rules.clear()
+        load_sheet.clear()
+        load_all_data.clear()
+        return True, (f"'{FEE_SETTINGS_SHEET}' 시트에 {len(new_rows)}개 계좌를 추가했습니다."
+                      + (f" '거래이력'에 {', '.join(missing)} 열도 추가했습니다." if missing else ""))
+    except Exception as e:
+        logging.warning("수수료설정 만들기 실패: %s", e)
+        return False, f"설정 시트를 만드는 중 오류가 발생했습니다: {e}"
+
+def render_fee_settings(trade_df: pd.DataFrame):
+    """실현손익 화면 위쪽의 '💸 수수료·세금 반영 설정' 펼치기. 현재 적용 중인 요율을 보여주고,
+    설정 시트가 없거나 새 계좌가 생겼을 때 버튼 한 번으로 시트를 만들어준다."""
+    rules = _active_fee_rules()
+    sid = st.session_state.get("spreadsheet_id", "")
+    accounts = []
+    if trade_df is not None and not trade_df.empty and "운용사" in trade_df.columns:
+        accounts = sorted({str(a).strip() for a in trade_df["운용사"] if str(a).strip()})
+    missing_accounts = [a for a in accounts if a not in rules]
+    has_override_cols = trade_df is not None and all(c in trade_df.columns for c in FEE_OVERRIDE_COLUMNS)
+
+    label = "💸 수수료·세금 반영 설정" + (" (적용 중)" if rules else " (미설정)")
+    with st.expander(label, expanded=False):
+        st.markdown(
+            "**실현손익에서 수수료와 증권거래세를 빼서 증권사 화면의 '실현손익'에 가깝게 맞춥니다.**\n\n"
+            "- **자동 계산:** `수수료설정` 시트에 계좌별 요율(%)을 적어 두면 모든 거래에 적용됩니다(국내 종목, 원 미만 절사).\n"
+            "- **직접 입력:** 증권사 체결내역의 실제 금액이 다르면 `거래이력`의 `수수료`·`거래세` 칸에 그 거래의 금액(원)을 적습니다. "
+            "칸에 값이 있으면(0도 포함) 자동 계산보다 우선하고, 비워두면 자동 계산합니다.\n"
+            "- **증권거래세:** 팔 때만 붙고, 2026년 기준 코스피·코스닥 주식은 합계 0.20%, ETF는 0%가 기본값입니다.\n"
+            "- **보유 종목의 평균단가·매입금액은 바뀌지 않습니다.** 실현손익과 누적 총손익에만 반영됩니다."
+        )
+        if rules:
+            rule_df = pd.DataFrame([
+                {"운용사": acc, "매수수수료율(%)": r["buy_fee"], "매도수수료율(%)": r["sell_fee"],
+                 "주식 거래세율(%)": r["stock_tax"], "ETF 거래세율(%)": r["etf_tax"]}
+                for acc, r in rules.items()
+            ])
+            st.dataframe(rule_df, width="stretch", hide_index=True)
+            st.caption("요율을 바꾸려면 구글시트의 `수수료설정` 탭을 고치세요(앱에 반영되기까지 최대 30초 정도 걸립니다). "
+                       "수수료율이 0이면 수수료는 빠지지 않고 거래세만 반영됩니다.")
+        else:
+            st.info("아직 `수수료설정` 시트가 없어서 수수료·세금이 반영되지 않습니다(이전과 같은 숫자).")
+        if missing_accounts or not has_override_cols:
+            btn = "➕ 설정 시트 만들기 / 새 계좌 추가" if rules else "➕ 설정 시트 만들기"
+            if missing_accounts:
+                st.caption("설정이 없는 계좌: " + ", ".join(missing_accounts))
+            if st.button(btn, key="fee_setup_btn"):
+                ok, msg = setup_fee_settings(sid, missing_accounts)
+                if ok:
+                    st.session_state["fee_rules"] = load_fee_rules(sid)
+                    st.success(msg + " 구글시트의 `수수료설정` 탭에서 수수료율을 증권사 기준으로 고쳐주세요.")
+                else:
+                    st.warning(msg)
 
 def enrich_with_prices(holdings_df: pd.DataFrame, prices: dict) -> pd.DataFrame:
     """보유 종목에 현재가·평가금액·손익 추가."""
@@ -6001,6 +6191,8 @@ def main(spreadsheet_id: str):
     # 데이터 로드
     with st.spinner("데이터 불러오는 중..."):
         trade_df, nonstock_df, monthly_df, transfer_df, cashlog_df = load_all_data(spreadsheet_id)
+        # [v2.1.34] 수수료 요율 — 실현손익 계산(calc_realized_pnl)이 세션에서 읽는다. 설정 시트가 없으면 {}
+        st.session_state["fee_rules"] = load_fee_rules(spreadsheet_id)
 
     # 거래이력 사전 점검 (빈 셀, 거래구분 오타, 초과매도 등 흔한 입력 오류 안내)
     # [v2.1.23] 경고 개수가 실행마다 달라져도 아래 화면 요소의 위치가 밀리지 않도록 항상 존재하는
@@ -7810,11 +8002,19 @@ def render_cashflow(trade_df, cashlog_df=None):
         _render_cashlog_section(cashlog_df)
         return
 
+    render_fee_settings(trade_df)  # [v2.1.34] 설정 변경 직후 아래 숫자에 바로 반영되도록 계산보다 먼저 그린다
     realized_df = calc_realized_pnl(trade_df)
 
     # ── 실현손익 요약 ──
     st.markdown('<div class="section-title">실현손익 (매도 건 기준)</div>', unsafe_allow_html=True)
     st.caption("📌 평균매입가법으로 계산하며, 이 화면과 다른 모든 화면이 동일한 계산 함수 하나를 공유합니다.")
+    if not realized_df.empty:
+        _cost_total = int(realized_df["수수료·세금"].sum())
+        if _cost_total > 0:
+            st.caption(f"💸 수수료·세금 {fmt_money_full(_cost_total)}이(가) 반영된 금액입니다 "
+                       "(실현손익 = 매도금액 − 매입금액 − 수수료·세금).")
+        else:
+            st.caption("💸 수수료·세금은 반영되지 않은 금액입니다(위 '수수료·세금 반영 설정'에서 설정할 수 있습니다).")
 
     if realized_df.empty:
         st.info("매도 거래가 없어 실현손익이 없습니다.")
@@ -7856,7 +8056,7 @@ def render_cashflow(trade_df, cashlog_df=None):
         styled = styled.applymap(style_pnl_cell, subset=["실현손익"])
     col_config = build_number_column_config(
         display_realized,
-        money_cols=["매도단가", "평균매입단가", "매도금액", "매입금액", "실현손익"],
+        money_cols=["매도단가", "평균매입단가", "매도금액", "매입금액", "수수료·세금", "실현손익"],
     )
     st.dataframe(
         styled, width="stretch", hide_index=True,
