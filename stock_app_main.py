@@ -58,7 +58,11 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.35"
+APP_VERSION = "v2.1.36"
+# [2026-12-16] v2.1.35 → v2.1.36: 앱의 표 정렬 통일(John 요청) — 제목 가운데, 텍스트 가운데, 숫자 오른쪽, 비고·메모류 왼쪽.
+#  Streamlit 표(st.dataframe)는 제목·셀 정렬을 바꿀 수 없어, 조회용 표는 pandas Styler가 만든 HTML 표(show_table)로 교체했다.
+#  숫자 콤마·%·링크 열·손익 색상은 그대로. 열 클릭 정렬·열 너비 조절은 없어진다. 행 선택 표(오늘의 리포트 전체 요약)와
+#  편집 표(가져오기 미리보기)는 기능상 기존 Streamlit 표를 유지. 직접 만든 HTML 표(자산군 요약)도 같은 규칙으로 정렬.
 # [2026-12-16] v2.1.34 → v2.1.35: 체험(시연) 모드에서도 수수료·세금 반영 화면이 보이도록 가상 요율 적용(John 지적: 체험 버전엔 반영이 안 됨).
 #  demo_data.DEMO_FEE_RULES를 load_fee_rules()가 체험 모드에서 반환. 실제 사용자 데이터·운영 앱 동작은 변화 없음.
 # [2026-12-16] v2.1.33 → v2.1.34: 수수료·증권거래세를 실현손익에 반영(John 요청, 혼합 방식).
@@ -888,7 +892,7 @@ def _render_import_undo(trade_df: pd.DataFrame):
         rows = trade_df[(trade_df["비고"].fillna("").astype(str).str.strip() == b["비고"])
                         & (trade_df["운용사"].fillna("").astype(str).str.strip() == b["계좌"])]
         show_cols = [c for c in ["거래일자", "종목명", "거래구분", "거래수량", "거래단가", "운용사"] if c in rows.columns]
-        st.dataframe(rows[show_cols].rename(columns={"운용사": "계좌"}), hide_index=True, width="stretch",
+        show_table(rows[show_cols].rename(columns={"운용사": "계좌"}), hide_index=True, width="stretch",
                      height=min(400, 50 + 35 * len(rows)))
         key_suffix = hashlib.md5(f"{b['비고']}|{b['계좌']}".encode("utf-8")).hexdigest()[:8]
         confirm = st.checkbox(f"위 {b['건수']}건을 거래이력에서 지웁니다. (지운 뒤에는 앱에서 되살릴 수 없습니다)",
@@ -935,7 +939,7 @@ def _render_generic_trade_import(trade_df: pd.DataFrame, uploaded):
         st.warning("열 제목 줄 아래에 데이터가 없습니다. 줄 번호를 확인해주세요.")
         return
     st.caption("파일 앞부분 미리보기 (열 제목이 맞게 잡혔는지 확인하세요)")
-    st.dataframe(table.head(5), hide_index=True, width="stretch")
+    show_table(table.head(5), hide_index=True, width="stretch")
 
     columns = list(table.columns)
     st.markdown("**각 항목이 파일의 어느 열인지 지정해주세요**")
@@ -3825,7 +3829,7 @@ def render_fee_settings(trade_df: pd.DataFrame):
                  "주식 거래세율(%)": r["stock_tax"], "ETF 거래세율(%)": r["etf_tax"]}
                 for acc, r in rules.items()
             ])
-            st.dataframe(rule_df, width="stretch", hide_index=True)
+            show_table(rule_df, width="stretch", hide_index=True)
             st.caption("요율을 바꾸려면 구글시트의 `수수료설정` 탭을 고치세요(앱에 반영되기까지 최대 30초 정도 걸립니다). "
                        "수수료율이 0이면 수수료는 빠지지 않고 거래세만 반영됩니다.")
         else:
@@ -4116,6 +4120,105 @@ def build_number_column_config(df: pd.DataFrame, money_cols: list[str] = None, p
     return config
 
 # ============================================================
+# 표 정렬 규칙·HTML 표 (v2.1.36) — 앱의 조회용 표를 show_table()로 통일
+# ============================================================
+# 규칙: 제목은 가운데, 내용 중 텍스트는 가운데, 숫자(금액·수량·%)는 오른쪽, 비고·메모처럼 길게 쓰는 칸은 왼쪽.
+# Streamlit 표(st.dataframe)는 화면에 그림처럼 그려져서 제목 줄 정렬을 바꿀 수 없다. 그래서 조회용 표는
+# pandas Styler가 만든 HTML 표로 그리고(show_table) 같은 규칙을 CSS로 적용한다.
+# [예외] 행을 눌러 선택하는 표(오늘의 리포트 '보유종목 전체 요약')와 직접 고치는 표(가져오기 미리보기)는
+#  선택·편집 기능이 Streamlit 표에만 있어서 st.dataframe / st.data_editor 그대로 둔다.
+_TABLE_LEFT_KEYWORDS = ("비고", "메모", "사유", "코멘트", "요약", "설명", "내용", "제목")
+_NUMERIC_TEXT_RE = re.compile(r"^[\s+\-−▲▼]*[\d,]+(\.\d+)?\s*(%|원|주|건|배|\$|USD|KRW)?\s*$")
+_DATE_TEXT_RE = re.compile(r"^\d{4}[-./]\d{1,2}([-./]\d{1,2})?")
+
+def _table_column_alignment(name, series) -> str:
+    """열 이름과 값으로 'left' / 'center' / 'right' 결정. 숫자형·숫자처럼 생긴 문자열은 오른쪽,
+    비고류 자유서술 칸은 왼쪽, 날짜·종목코드·일반 텍스트는 가운데."""
+    n = str(name)
+    if any(k in n for k in _TABLE_LEFT_KEYWORDS):
+        return "left"
+    if "코드" in n:
+        return "center"
+    try:
+        if pd.api.types.is_bool_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
+            return "center"
+        if pd.api.types.is_numeric_dtype(series):
+            return "right"
+        vals = [str(v).strip() for v in series.dropna().tolist()[:60]]
+        vals = [v for v in vals if v not in ("", "-")]
+        if vals and all(_NUMERIC_TEXT_RE.match(v) and not _DATE_TEXT_RE.match(v) for v in vals):
+            return "right"
+    except Exception:
+        pass
+    return "center"
+
+def _table_cell_formatter(cfg_entry):
+    """column_config 항목(NumberColumn 형식·LinkColumn 표시문구)을 읽어 셀 하나를 HTML 문자열로 바꾸는 함수를 만든다."""
+    tc = {}
+    if isinstance(cfg_entry, dict):
+        tc = cfg_entry.get("type_config") or {}
+    ctype, fmt, link_text = tc.get("type"), tc.get("format"), tc.get("display_text")
+
+    def _esc(text: str) -> str:
+        return html_lib.escape(text).replace("$", "&#36;")  # '$'가 마크다운 수식으로 오인되지 않게 변환
+
+    def _f(v):
+        try:
+            if v is None or v is pd.NaT or (not isinstance(v, str) and pd.isna(v)):
+                return "-"
+        except (TypeError, ValueError):
+            pass
+        if ctype == "link":
+            url = str(v).strip()
+            if url.startswith(("http://", "https://")):
+                return ('<a href="' + html_lib.escape(url, quote=True) + '" target="_blank" rel="noopener noreferrer">'
+                        + _esc(str(link_text or url)) + "</a>")
+            return _esc(url) if url else "-"
+        if isinstance(v, (bool, np.bool_)):
+            return "✓" if v else ""
+        if isinstance(v, (int, float, np.integer, np.floating)):
+            x = float(v)
+            if fmt and fmt != "localized" and "%" in str(fmt):
+                try:
+                    return _esc(str(fmt) % x)
+                except (TypeError, ValueError):
+                    pass
+            if abs(x) < 1e15 and x == int(x):
+                return f"{int(x):,}"
+            return f"{x:,.2f}"
+        if isinstance(v, (pd.Timestamp, datetime, date)):
+            return _esc(v.strftime("%Y-%m-%d"))
+        return _esc(str(v))
+    return _f
+
+def show_table(data=None, *args, height=None, column_config=None, **kwargs):
+    """st.dataframe의 대체 — 조회용 표를 정렬 규칙에 맞춘 HTML 표로 그린다(제목 가운데·텍스트 가운데·숫자 오른쪽·비고 왼쪽).
+    DataFrame 또는 pandas Styler(손익 색상 유지)를 받고, column_config의 숫자 형식(콤마·%)·링크 열·숨김 열(None)을 따른다.
+    height는 표 안에서 스크롤이 생기는 최대 높이(px). 만들다 실패하면 기존 st.dataframe으로 대신 보여준다."""
+    try:
+        from pandas.io.formats.style import Styler
+        sty = data if isinstance(data, Styler) else (data.style if isinstance(data, pd.DataFrame)
+                                                     else pd.DataFrame(data).style)
+        df = sty.data
+        cfg = column_config if isinstance(column_config, dict) else {}
+        sty.hide(axis="index")
+        hidden = [c for c in df.columns if c in cfg and cfg[c] is None]
+        if hidden:
+            sty.hide(subset=hidden, axis="columns")
+        for i, col in enumerate(df.columns):
+            if col in hidden:
+                continue
+            sty.format(_table_cell_formatter(cfg.get(col)), subset=[col])
+            sty.set_properties(subset=[col], **{"text-align": _table_column_alignment(col, df.iloc[:, i])})
+        table_html = sty.to_html(table_attributes='class="apptbl"')
+        table_html = re.sub(r"\s*\n\s*", " ", table_html)  # 한 줄로 합쳐 마크다운이 빈 줄·들여쓰기를 잘못 해석하지 않게 함
+        max_h = int(height) if height else 420
+        st.markdown(f'<div class="apptbl-wrap" style="max-height:{max_h}px">{table_html}</div>', unsafe_allow_html=True)
+    except Exception as e:
+        logging.warning("HTML 표 생성 실패(기존 표로 표시): %s", e)
+        st.dataframe(data, *args, height=height, column_config=column_config, **kwargs)
+
+# ============================================================
 # CSS
 # ============================================================
 # 라이트/다크 테마별 색상 변수는 별도의 작은 CSS 블록으로 주입 (아래 큰 CSS 블록은
@@ -4139,7 +4242,18 @@ st.markdown(f"""
     --overlay-06: {"rgba(0,0,0,0.1)"   if IS_LIGHT_THEME else "rgba(255,255,255,0.06)"};
     --overlay-08: {"rgba(0,0,0,0.12)"  if IS_LIGHT_THEME else "rgba(255,255,255,0.08)"};
     --overlay-10: {"rgba(0,0,0,0.15)"  if IS_LIGHT_THEME else "rgba(255,255,255,0.1)"};
+    --tbl-head-bg: {"#eceef2" if IS_LIGHT_THEME else "#1b2130"};
 }}
+/* [v2.1.36] show_table()이 그리는 HTML 표 — 제목 가운데 고정(스크롤해도 위에 붙음), 셀 정렬은 열마다 인라인 지정 */
+.apptbl-wrap {{ overflow: auto; border: 1px solid var(--card-border); border-radius: 8px; margin: 0.3rem 0 0.9rem; }}
+.apptbl-wrap table.apptbl {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
+.apptbl-wrap table.apptbl thead th {{ position: sticky; top: 0; z-index: 1; background: var(--tbl-head-bg);
+    text-align: center !important; font-weight: 600; color: var(--text-dim); white-space: nowrap;
+    padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--card-border); }}
+.apptbl-wrap table.apptbl td {{ padding: 0.45rem 0.75rem; white-space: nowrap; border-bottom: 1px solid var(--card-border); }}
+.apptbl-wrap table.apptbl tbody tr:last-child td {{ border-bottom: none; }}
+.apptbl-wrap table.apptbl tbody tr:hover td {{ background: var(--overlay-05); }}
+.apptbl-wrap table.apptbl a {{ color: var(--color-down); text-decoration: none; }}
 </style>
 """, unsafe_allow_html=True)
 
@@ -4895,7 +5009,7 @@ def render_admin_panel():
                 elif selected_admin_tab == "사용자 현황":
                     if not df_acc.empty:
                         display_cols = [c for c in ["이메일", "이름", "상태", "등록일"] if c in df_acc.columns]
-                        st.dataframe(df_acc[display_cols], width="stretch", hide_index=True)
+                        show_table(df_acc[display_cols], width="stretch", hide_index=True)
                         st.caption(f"총 {len(df_acc)}개 계정 · 활성 {sum(df_acc['상태'] == '활성')}개 · "
                                    f"승인대기 {sum(df_acc['상태'] == '승인대기')}개")
                     else:
@@ -4920,7 +5034,7 @@ def render_admin_panel():
                     with st.expander("📝 업데이트 내역 관리", expanded=False):
                         existing_history = get_version_history()
                         if existing_history:
-                            st.dataframe(pd.DataFrame(existing_history), width="stretch", hide_index=True)
+                            show_table(pd.DataFrame(existing_history), width="stretch", hide_index=True)
                             st.caption(f"총 {len(existing_history)}건 등록됨 (오래된 순)")
                         else:
                             st.caption("아직 등록된 업데이트 내역이 없습니다.")
@@ -4991,7 +5105,7 @@ def render_admin_panel():
                             .format({"값": "{:,.2f}", "등락률(%)": "{:+.2f}"}, na_rep="-")
                             .map(style_pnl_cell, subset=["등락률(%)"])
                         )
-                        st.dataframe(styled, width="stretch", hide_index=True)
+                        show_table(styled, width="stretch", hide_index=True)
                         st.caption(f"기준시각: {mo.get('기준시각')}")
                         st.caption("⚠ '값'이 None(-)으로 나온 항목은 '오류' 칸에 실패 사유가 표시됩니다.")
 
@@ -5015,7 +5129,7 @@ def render_admin_panel():
                                 .format({"외국인(억원)": "{:+,.0f}", "기관(억원)": "{:+,.0f}", "개인(억원)": "{:+,.0f}"})
                                 .map(style_pnl_cell, subset=["외국인(억원)", "기관(억원)", "개인(억원)"])
                             )
-                            st.dataframe(styled_flow, width="stretch", hide_index=True)
+                            show_table(styled_flow, width="stretch", hide_index=True)
                         else:
                             st.caption("⚠ 코스피/코스닥 수급 데이터를 가져오지 못했습니다 (다음 금융 API 응답 실패).")
 
@@ -5054,7 +5168,7 @@ def render_admin_panel():
                                     st.warning("OutBlock_1이 비어 있습니다. 아래 원본 응답 전체를 확인하세요 — 에러 메시지가 다른 키에 담겨있을 수 있습니다.")
                                     st.json(raw_body)
                                 else:
-                                    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+                                    show_table(pd.DataFrame(rows), width="stretch", hide_index=True)
                                     st.caption(f"IDX_NM(지수명) 목록: {sorted({r.get('IDX_NM', '') for r in rows})}")
                         cur_k2, prev_k2, err_k2 = _krx_official_last_two_closes("kospi")
                         cur_q2, prev_q2, err_q2 = _krx_official_last_two_closes("kosdaq")
@@ -5076,13 +5190,13 @@ def render_admin_panel():
 
                         st.markdown("**📢 공시 (DART)**")
                         if report["공시"]:
-                            st.dataframe(pd.DataFrame(report["공시"]), width="stretch", hide_index=True)
+                            show_table(pd.DataFrame(report["공시"]), width="stretch", hide_index=True)
                         else:
                             st.caption("공시 없음 또는 조회 실패 (ETF는 DART 고유번호가 없어 정상적으로 비어있을 수 있음)")
 
                         st.markdown("**📰 뉴스 (네이버 증권)**")
                         if report["뉴스"]:
-                            st.dataframe(pd.DataFrame(report["뉴스"]), width="stretch", hide_index=True)
+                            show_table(pd.DataFrame(report["뉴스"]), width="stretch", hide_index=True)
                         else:
                             st.caption("뉴스 없음 또는 조회 실패")
                         if show_raw:
@@ -5090,7 +5204,7 @@ def render_admin_panel():
 
                         st.markdown("**📊 애널리스트 리포트 (네이버 증권)**")
                         if report["리포트"]:
-                            st.dataframe(pd.DataFrame(report["리포트"]), width="stretch", hide_index=True)
+                            show_table(pd.DataFrame(report["리포트"]), width="stretch", hide_index=True)
                         else:
                             st.caption("리포트 없음 또는 조회 실패")
                         if show_raw:
@@ -5120,7 +5234,7 @@ def render_admin_panel():
                             else:
                                 closes = get_yf_recent_closes(_YF_SPARK_TICKERS[spark_index])
                         if closes:
-                            st.dataframe(pd.DataFrame({"종가": closes}), width="stretch", hide_index=True)
+                            show_table(pd.DataFrame({"종가": closes}), width="stretch", hide_index=True)
                             st.caption(f"총 {len(closes)}개 거래일 (오래된 순, 마지막=오늘)")
                         else:
                             st.warning("종가 데이터를 가져오지 못했습니다.")
@@ -5725,7 +5839,7 @@ def render_daily_report(holdings_df: pd.DataFrame):
         st.markdown("**📢 공시 (DART)**")
         if report["공시"]:
             df_disc = pd.DataFrame(report["공시"])
-            st.dataframe(
+            show_table(
                 df_disc, width="stretch", hide_index=True,
                 column_config={
                     "링크": st.column_config.LinkColumn("링크", display_text="바로가기"),
@@ -5737,7 +5851,7 @@ def render_daily_report(holdings_df: pd.DataFrame):
         st.markdown("**📊 애널리스트 리포트**")
         if report["리포트"]:
             df_report = pd.DataFrame(report["리포트"])
-            st.dataframe(
+            show_table(
                 df_report, width="stretch", hide_index=True,
                 column_config=build_number_column_config(df_report, money_cols=["목표주가"]),
             )
@@ -6861,7 +6975,7 @@ def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None
     with col_table:
         st.markdown("<div style='height:40px'></div>", unsafe_allow_html=True)
         # f-string 중첩 따옴표 충돌 방지: 행을 개별 문자열로 조립
-        p_cell = "padding:0.55rem 0.8rem;"
+        p_cell = "padding:0.55rem 0.8rem;text-align:center;"
         p_right = "padding:0.55rem 0.8rem;text-align:right;"
         rows_html = ""
         for label, value, color in zip(_labels, _values, _colors):
@@ -6882,9 +6996,9 @@ def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None
         table_html = (
             "<table style='width:100%;border-collapse:collapse;font-size:0.97rem;'>"
             "<thead><tr style='border-bottom:1px solid var(--card-border);color:var(--text-dim);font-size:0.85rem;'>"
-            "<th style='padding:0.4rem 0.8rem;text-align:left;font-weight:400;'>자산군</th>"
-            "<th style='padding:0.4rem 0.8rem;text-align:right;font-weight:400;'>평가금액</th>"
-            "<th style='padding:0.4rem 0.8rem;text-align:right;font-weight:400;'>비중</th>"
+            "<th style='padding:0.4rem 0.8rem;text-align:center;font-weight:400;'>자산군</th>"
+            "<th style='padding:0.4rem 0.8rem;text-align:center;font-weight:400;'>평가금액</th>"
+            "<th style='padding:0.4rem 0.8rem;text-align:center;font-weight:400;'>비중</th>"
             "</tr></thead>"
             "<tbody style='border-bottom:1px solid var(--card-border);'>"
             + rows_html +
@@ -6964,7 +7078,7 @@ def render_dashboard(holdings_df, nonstock_df, monthly_df, prices, trade_df=None
                 table_df, money_cols=["통합원금", "통합평가", "손익"], pct_cols=["수익률"]
             )
             with st.expander("📋 월별 상세 표 보기 (정확한 금액·손익·수익률)"):
-                st.dataframe(
+                show_table(
                     styled_trend, width="stretch", hide_index=True,
                     column_config=col_config,
                     height=min(320, 50 + 40 * len(table_df)),
@@ -7183,7 +7297,7 @@ def render_holdings(holdings_df, prices, nonstock_df=None, 시세기준시각=No
             "수익률": st.column_config.NumberColumn("수익률", format="%.2f%%"),
         }
 
-        st.dataframe(
+        show_table(
             styled_table,
             width="stretch",
             hide_index=True,
@@ -7984,7 +8098,7 @@ def render_trades(trade_df):
     col_config = build_number_column_config(
         display_df, money_cols=["거래수량", "거래단가", "거래금액"]
     )
-    st.dataframe(
+    show_table(
         display_df,
         width="stretch",
         hide_index=True,
@@ -8062,7 +8176,7 @@ def render_cashflow(trade_df, cashlog_df=None):
         display_realized,
         money_cols=["매도단가", "평균매입단가", "매도금액", "매입금액", "수수료·세금", "실현손익"],
     )
-    st.dataframe(
+    show_table(
         styled, width="stretch", hide_index=True,
         column_config=col_config,
         height=min(560, 50 + 45 * len(display_realized)),
@@ -8204,7 +8318,7 @@ def _render_cashlog_section(cashlog_df):
         "날짜", ascending=False
     ) if "날짜" in log_df.columns else log_df
     col_config = build_number_column_config(display_log, money_cols=["금액"])
-    st.dataframe(display_log, width="stretch", hide_index=True, column_config=col_config)
+    show_table(display_log, width="stretch", hide_index=True, column_config=col_config)
 
 
 # ============================================================
@@ -8303,7 +8417,7 @@ def render_data_mgmt(nonstock_df):
             style_pnl_cell, subset=["평가손익", "수익률"] if show_pnl else []
         ) if show_pnl else table_df
 
-        st.dataframe(
+        show_table(
             styled,
             width="stretch",
             hide_index=True,
