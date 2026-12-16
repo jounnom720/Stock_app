@@ -58,7 +58,9 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.34"
+APP_VERSION = "v2.1.35"
+# [2026-12-16] v2.1.34 → v2.1.35: 체험(시연) 모드에서도 수수료·세금 반영 화면이 보이도록 가상 요율 적용(John 지적: 체험 버전엔 반영이 안 됨).
+#  demo_data.DEMO_FEE_RULES를 load_fee_rules()가 체험 모드에서 반환. 실제 사용자 데이터·운영 앱 동작은 변화 없음.
 # [2026-12-16] v2.1.33 → v2.1.34: 수수료·증권거래세를 실현손익에 반영(John 요청, 혼합 방식).
 #  ① "수수료설정" 시트(계좌별 매수·매도 수수료율, 주식·ETF 거래세율)로 자동 계산 ② 거래이력의 선택 열 "수수료"·"거래세"에
 #  금액을 적으면 그 거래만 직접 입력 값을 우선 적용 ③ 설정·직접 입력이 없는 계좌는 이전과 같은 숫자.
@@ -3749,9 +3751,11 @@ def calc_realized_pnl(trade_df: pd.DataFrame) -> pd.DataFrame:
 # ============================================================
 @st.cache_data(ttl=30)
 def load_fee_rules(spreadsheet_id: str) -> dict:
-    """'수수료설정' 시트를 읽어 계좌별 요율 dict로 반환. 시트가 없으면 {}(=비용 미반영). 체험 모드도 {}."""
+    """'수수료설정' 시트를 읽어 계좌별 요율 dict로 반환. 시트가 없으면 {}(=비용 미반영).
+    체험 모드는 시트 대신 demo_data의 가상 요율을 돌려줘서 수수료·세금이 반영된 화면을 보여준다(v2.1.35)."""
     if _is_demo_mode():
-        return {}
+        import demo_data
+        return {a: dict(r) for a, r in demo_data.DEMO_FEE_RULES.items()}
     return _parse_fee_rules(load_sheet_optional(FEE_SETTINGS_SHEET, spreadsheet_id))
 
 def setup_fee_settings(spreadsheet_id: str, accounts: list) -> tuple[bool, str]:

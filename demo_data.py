@@ -59,6 +59,13 @@ TRANSFER_COLUMNS = ["거래일자", "출금계좌", "출금자산군", "입금�
 CASHLOG_COLUMNS = ["날짜", "계좌", "구분", "금액", "사유"]
 
 
+# 체험 화면에서 "수수료·세금 반영"이 적용된 모습을 보여주기 위한 가상 요율(%) — 실제 증권사 요율이 아님.
+# stock_app_main.py의 load_fee_rules()가 체험 모드에서 이 값을 그대로 돌려준다(구글시트는 읽지 않음).
+DEMO_FEE_RULES = {
+    STOCK_ACCOUNT: {"buy_fee": 0.015, "sell_fee": 0.015, "stock_tax": 0.20, "etf_tax": 0.0},
+    IRP_ACCOUNT:   {"buy_fee": 0.0,   "sell_fee": 0.0,   "stock_tax": 0.20, "etf_tax": 0.0},
+}
+
 def demo_codes() -> list:
     """가상 거래에 쓰이는 종목코드 목록(시세 조회 대상)."""
     return sorted({code for _, code, _, _, _ in _TRADE_PLAN})
