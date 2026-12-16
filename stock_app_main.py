@@ -58,7 +58,8 @@ PLOTLY_CONFIG = {
     # '차트 자체'를 확대/축소하게 되고, 페이지 전체가 커지는 문제가 사라진다.
     "scrollZoom": True,
 }
-APP_VERSION = "v2.1.36"
+APP_VERSION = "v2.1.37"
+# [2026-12-16] v2.1.37: 오늘의 리포트 '보유종목 전체 요약' 표도 HTML 표로 교체(행 클릭 선택 기능 삭제, 아래 종목 선택 상자로 선택).
 # [2026-12-16] v2.1.35 → v2.1.36: 앱의 표 정렬 통일(John 요청) — 제목 가운데, 텍스트 가운데, 숫자 오른쪽, 비고·메모류 왼쪽.
 #  Streamlit 표(st.dataframe)는 제목·셀 정렬을 바꿀 수 없어, 조회용 표는 pandas Styler가 만든 HTML 표(show_table)로 교체했다.
 #  숫자 콤마·%·링크 열·손익 색상은 그대로. 열 클릭 정렬·열 너비 조절은 없어진다. 행 선택 표(오늘의 리포트 전체 요약)와
@@ -4125,8 +4126,8 @@ def build_number_column_config(df: pd.DataFrame, money_cols: list[str] = None, p
 # 규칙: 제목은 가운데, 내용 중 텍스트는 가운데, 숫자(금액·수량·%)는 오른쪽, 비고·메모처럼 길게 쓰는 칸은 왼쪽.
 # Streamlit 표(st.dataframe)는 화면에 그림처럼 그려져서 제목 줄 정렬을 바꿀 수 없다. 그래서 조회용 표는
 # pandas Styler가 만든 HTML 표로 그리고(show_table) 같은 규칙을 CSS로 적용한다.
-# [예외] 행을 눌러 선택하는 표(오늘의 리포트 '보유종목 전체 요약')와 직접 고치는 표(가져오기 미리보기)는
-#  선택·편집 기능이 Streamlit 표에만 있어서 st.dataframe / st.data_editor 그대로 둔다.
+# [예외] 직접 고치는 표(가져오기 미리보기)는 편집 기능이 st.data_editor에만 있어서 그대로 둔다.
+#  (v2.1.37부터 '보유종목 전체 요약'도 HTML 표 — 행 클릭 선택은 없어지고 아래 선택 상자로 고른다)
 _TABLE_LEFT_KEYWORDS = ("비고", "메모", "사유", "코멘트", "요약", "설명", "내용", "제목")
 _NUMERIC_TEXT_RE = re.compile(r"^[\s+\-−▲▼]*[\d,]+(\.\d+)?\s*(%|원|주|건|배|\$|USD|KRW)?\s*$")
 _DATE_TEXT_RE = re.compile(r"^\d{4}[-./]\d{1,2}([-./]\d{1,2})?")
@@ -5669,7 +5670,6 @@ def render_daily_report(holdings_df: pd.DataFrame):
             "목표주가": r["목표주가"],
             "투자의견": r["투자의견"],
         } for r in overview_rows])
-        ov_labels = [f"{r['종목명']} ({r['종목코드']})" for r in overview_rows]
 
         def _sign_color(v):
             # 등락률 칸은 아래에서 "▲ 1.20%" 같은 글자로 바꿔 넣으므로 화살표로 색을 정한다.
@@ -5703,39 +5703,9 @@ def render_daily_report(holdings_df: pd.DataFrame):
             .map(_opinion_color, subset=["투자의견"])
             .map(_importance_color, subset=["중요도"])
         )
-        st.caption("👆 행을 누르면 바로 아래 '종목 상세 리포트'가 그 종목으로 바뀝니다. 중요도 A → B → C 순으로 정렬됩니다.")
-        ov_event = st.dataframe(
-            ov_styled,
-            hide_index=True,
-            width="stretch",
-            on_select="rerun",
-            selection_mode="single-row",
-            key="daily_report_overview_table",
-            column_config={
-                "판단": st.column_config.TextColumn("판단", width="small"),
-                "종목명": st.column_config.TextColumn("종목명", width="medium"),
-                "중요도": st.column_config.TextColumn("중요도", width="small"),
-                "현재가": st.column_config.TextColumn("현재가", width="small"),
-                "등락률": st.column_config.TextColumn("등락률", width="small"),
-                "핵심 요약": st.column_config.TextColumn("핵심 요약", width="large",
-                                                     help="AI가 오늘 수집된 기사 제목·공시로 만든 한 줄 요약(참고용)"),
-                "목표주가": st.column_config.TextColumn("목표주가", width="small"),
-                "투자의견": st.column_config.TextColumn("투자의견", width="small"),
-            },
-        )
-        # 표에서 새로 고른 행만 아래 선택 상자에 반영한다. 같은 선택이 계속 유지되는 동안에는 덮어쓰지 않아서,
-        # 사용자가 아래 선택 상자로 다른 종목을 골라도 표 선택이 그걸 되돌리지 않는다.
-        try:
-            _sel_rows = list(ov_event.selection.rows) if ov_event is not None else []
-        except Exception:
-            _sel_rows = []
-        if _sel_rows and 0 <= _sel_rows[0] < len(ov_labels):
-            _picked = ov_labels[_sel_rows[0]]
-            if st.session_state.get("_daily_report_last_pick") != _picked:
-                st.session_state["_daily_report_last_pick"] = _picked
-                st.session_state["daily_report_stock_select"] = _picked
-        else:
-            st.session_state.pop("_daily_report_last_pick", None)
+        st.caption("중요도 A → B → C 순으로 정렬됩니다. 종목별 상세는 아래 '종목 상세 리포트'에서 종목을 골라 확인하세요.")
+        # [v2.1.36, John 요청] 표 정렬 통일을 위해 행 선택 방식을 없애고 HTML 표로 표시 (종목 선택은 아래 선택 상자)
+        show_table(ov_styled, height=420)
 
         st.caption(
             "목표주가·투자의견은 네이버 증권 컨센서스 기준(참고용)이며, ETF는 컨센서스가 없어 '-'로 표시됩니다. "
@@ -5761,7 +5731,7 @@ def render_daily_report(holdings_df: pd.DataFrame):
     # 표에서 고른 종목이 목록에 없으면(보유종목 변경 직후 등) 선택값을 지워 오류를 막는다.
     if st.session_state.get("daily_report_stock_select") not in code_by_label:
         st.session_state.pop("daily_report_stock_select", None)
-    selected_label = st.selectbox("리포트를 볼 종목 선택 (위 표에서 행을 눌러도 바뀝니다)",
+    selected_label = st.selectbox("리포트를 볼 종목 선택",
                                   list(code_by_label.keys()), key="daily_report_stock_select")
 
     if not selected_label:
